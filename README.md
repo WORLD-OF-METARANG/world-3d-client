@@ -1,405 +1,220 @@
-# Metaverse Server
+<!-- METARANG-7LANG-HEADER-START -->
+<!-- METARANG-DOC-REV: 2026-12-20T20:32:07Z | af60c7963bb9 -->
+<div itemscope itemtype="https://schema.org/SoftwareSourceCode">
+  <meta itemprop="name" content="WORLD-OF-METARANG / world-3d-client" />
+  <meta itemprop="codeRepository" content="https://github.com/WORLD-OF-METARANG/world-3d-client" />
+  <meta itemprop="programmingLanguage" content="C# (Unity 6000.2.6f2), URP 17.2.0, OpenXR 1.15.1, Native gRPC, WebGL JSlib, HLSL" />
+  <meta itemprop="version" content="AUDIT-v2026.12.19-R3" />
+  <meta itemprop="inLanguage" content="en-US" />
+</div>
 
-Modular server infrastructure for metaverse gameplay, identity management, realtime communication, Room management, and Dedicated Game Server allocation.
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
-## Overview
+**Official Languages (7/7):** [English](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/README.md) · [فارسی](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.fa.md) · [العربية](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.ar.md) · [Русский](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.ru.md) · [简体中文](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.zh.md) · [Türkçe](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.tr.md) · [日本語](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.ja.md)
 
-The server starts from `src/index.js`. It validates the environment, connects to MongoDB, prepares the public Lobby Room, creates the HTTP server, attaches GameServerControl, starts the shared Realtime core, and finally registers the gRPC services and realtime streaming service.
+> **Architectural Role (`3d-spatial-unity` · `REPO-028`):** Modular server infrastructure and Unity 3D project for Metaverse Rang, featuring real-time gameplay, identity management, and dedicated server allocation.
+<!-- METARANG-7LANG-HEADER-END -->
 
-The API core is implemented with gRPC. WebGL uses Envoy and gRPC-Web over HTTP/1.1 because browser networking imposes different transport constraints. Native clients such as Windows and Quest use gRPC directly. Realtime uses two transport adapters: WebSocket and bidirectional gRPC streaming. Both adapters use the same Realtime Core, Router, RoomManager, Registry, and Game Services.
+# `WORLD-OF-METARANG / world-3d-client` (Unity 6 Multi-Platform 3D & OpenXR Metaverse Client)
 
-## Startup Flow
+Multi-platform **Unity 6 (`6000.2.6f2`, URP `17.2.0`)** 3D Metaverse client serving Windows Standalone, Android/Quest 3 OpenXR (`1.15.1`, `androidxr-openxr 1.0.1`, `AR Foundation 6.2.0`, `XR Interaction Toolkit 3.2.1`, `XR Hands 1.6.1`), and Browser WebGL via dual transport stacks (Native gRPC + Bidirectional gRPC Streaming `RealtimeStreamService.Open`, WebGL `.jslib` WebSocket bridges, and Mirror Networking), Addressables `2.7.6` dynamic scene streaming, Ready Player Me avatars, RTL TextMeshPro `3.4.5`, vehicles, minimap, day-night cycle, and dedicated game server ticket handshakes.
 
-```text
-src/index.js
-  -> validateConfig()
-  -> connectDatabase()
-  -> ensurePublicLobbyRoomReady()
-  -> createHttpServer()
-  -> attachGameServerControl()
-  -> attachRealtime()                         # WebSocket
-  -> registerPublicLobbyInRoomManager()
-  -> startGrpcServer()
-       -> register AuthService
-       -> register HealthService
-       -> attachGrpcStreamingRealtimeCore()
-  -> setupGracefulShutdown()
+> **Security & Public Repository Notice: Never commit production credentials, signing keys, TLS private keys, `.env` secrets, or unencrypted tokens to public branches, issues, or Pull Requests. Report vulnerabilities confidentially per `SECURITY.md`.**
+
+---
+
+## 1. Architectural Role & 4D Governance Taxonomy
+
+Multi-platform **Unity 6 (`6000.2.6f2`, URP `17.2.0`)** 3D Metaverse client serving Windows Standalone, Android/Quest 3 OpenXR (`1.15.1`, `androidxr-openxr 1.0.1`, `AR Foundation 6.2.0`, `XR Interaction Toolkit 3.2.1`, `XR Hands 1.6.1`), and Browser WebGL via dual transport stacks (Native gRPC + Bidirectional gRPC Streaming `RealtimeStreamService.Open`, WebGL `.jslib` WebSocket bridges, and Mirror Networking), Addressables `2.7.6` dynamic scene streaming, Ready Player Me avatars, RTL TextMeshPro `3.4.5`, vehicles, minimap, day-night cycle, and dedicated game server ticket handshakes.
+
+| Governance Dimension | Verified Ground-Truth Value | Canonical Reference |
+| :--- | :--- | :--- |
+| **Repository ID & Package** | `REPO-028` · `WORLD-OF-METARANG/world-3d-client` · Meta_Linked_World (`com.metargb.linkedworld`, Unity `6000.2.6f2`, v`0.1.0`) | `audit-engine/catalog/index-40-repos.json` |
+| **Dimension 1 — Science Branch** | `3d-spatial-unity` (3D Spatial World, Unity 6 & 3D Asset Pipeline) | `audit-engine/catalog/index-40-repos.json` |
+| **Dimension 2 — Execution Plane** | Spatial-Unity-GIS (`unity6-urp-openxr-webgl-client`) | `repo-topology/topology/repos.json` |
+| **Dimension 3 — Criticality Tier** | `Tier-1-Mission-Critical` | `executive-specs/architecture/org-40-taxonomy.json` |
+| **Dimension 4 — Audit Version & Readiness** | `AUDIT-v2026.12.19-R3` · **`83%`** | `audit-engine` Forensic Vault |
+| **Baseline Commit SHA (`origin/main`)** | `0880bc19065ebca306704de673cd259ff618f58e` | `git rev-parse origin/main` |
+| **Codebase Footprint** | **`5881`** tracked files · **`254`** non-test modules (`50,709` LOC) · **`35`** test/selftest files | Direct AST & Git scan of `origin/main` |
+| **Exported Public Symbols** | **`414`** indexed AST / protocol / workflow symbols | `code-graph/snapshots/repos/world-3d-client.symbols.json` |
+| **License & Ownership** | `AGPL-3.0-only` · CODEOWNER `@hosseinqadiri` | `LICENSE`, `.github/CODEOWNERS` |
+| **Atomic-Lock Peers** | `world-3d-server`, `assets-3d-models`, `shared-contracts`, `sso-core`, `ci-actions` | Cross-repo dependency mesh |
+| **Primary Domains & Bale Group** | `dev-world-3d.metarang.com`, `world.metarang.com`, `accounts.irpsc.com` · `repo:world-3d-client` (`team_chat_id: 4662887635`) | `github-bale-router/kv-seed.json` |
+
+---
+
+## 2. Cross-Repository Architecture & Execution Topology
+
+### 2.1 Cross-Repository Dependency & Blast-Radius Flowchart
+
+```mermaid
+flowchart LR
+    U["Citizen Device (Windows / Quest 3 OpenXR / WebGL)"] --> C["world-3d-client (Unity 6000.2.6f2 + URP 17.2)"]
+    C -->|"gRPC-Web :443 / Native gRPC :50052"| E["world-3d-server (Envoy 1.32.2 + Node.js 22)"]
+    C -->|"WebSocket / Mirror Dedicated Room"| D["Linux Dedicated Game Server (world-3d-server)"]
+    C -->|"Addressables 2.7.6 / GLB Assets"| A["assets-3d-models (MR-3D-EXEC-V5.0)"]
+    E -->|"OAuth / Identity Bridge"| S["sso-core (accounts.irpsc.com)"]
+    E -->|"7/7 Verified .proto Contracts"| SC["shared-contracts (proto/world3d)"]
 ```
 
-## Repository Structure
+### 2.2 Spatial Runtime & Governance Interaction Sequence
 
-```text
-metaverse-server/
-├── src/index.js
-├── src/config/
-├── src/core/auth/
-├── src/domain/auth/
-├── src/infra/mongo/
-├── src/transport/grpc/
-├── src/realTime/
-├── src/gameServerControl/
-├── src/integrations/microservice/
-├── src/health/
-├── src/http/
-├── protos/
-└── envoy/
+```mermaid
+sequenceDiagram
+    participant Client as world-3d-client (Unity 6)
+    participant Envoy as world-3d-server (Envoy/Node gRPC)
+    participant Control as GameServerControl Allocator
+    participant DGS as Linux Dedicated Game Server
+    Client->>Envoy: AuthService.Login (gRPC-Web :443 or Native :50052)
+    Envoy-->>Client: RS256 accessToken + refreshToken + User
+    Client->>Control: POST /api/game-server/ticket (Bearer accessToken)
+    Control-->>Client: Single-use join ticket + DGS room endpoint
+    Client->>DGS: WebSocket / Mirror handshake (ticket)
+    DGS-->>Client: Authoritative 3D world spawn + realtime state sync
 ```
 
-## Application Entry Point
+---
 
-### `src/index.js`
+## 3. Codebase Anatomy & Complete Exported Symbols Matrix
 
-### `main()`
-
-The main startup function. It validates configuration, connects to MongoDB, prepares the public Lobby Room, creates HTTP and realtime runtimes, starts gRPC, and registers graceful shutdown.
-
-### `validateConfig()`
-
-Validates the required gRPC, MongoDB, JWT, TLS, and internal-service configuration before any runtime is created.
-
-### `connectDatabase()`
-
-Creates the Mongoose connection used by the User, Room, RefreshToken, and profile repositories.
-
-### `ensurePublicLobbyRoomReady()`
-
-Creates or restores the public Lobby Room in MongoDB. The resulting Room definition is later registered in memory with `RoomManager.registerPermanentRoom()`.
-
-### `createHttpServer()`
-
-Creates the main HTTP server and connects the JWKS, Health, and Game Server Control handlers. Unknown routes return HTTP 404.
-
-### `setupGracefulShutdown()`
-
-Registers controlled shutdown for HTTP, gRPC, Realtime, and GameServerControl so connections, streams, sessions, and timers are released in order.
-
-## Environment Configuration
-
-### Location
-
-`src/config/env.js`, `src/config/validation.js`, `src/config/tls.js`
-
-### `loadConfig()`
-
-Reads the gRPC, WebSocket, Envoy, MongoDB, JWT, TLS, and microservice settings from the environment and produces the internal `cfg` object.
-
-### `validateConfig()`
-
-Validates ports, durations, file paths, security options, and required values before the server connects its runtimes.
-
-| Service | Default | Purpose |
-|---|---:|---|
-| gRPC | `50051` | API and native streaming |
-| WebSocket | `8080` | Realtime WebSocket transport |
-| Envoy TLS | `8443` | WebGL and gRPC-Web gateway |
-
-## Protobuf Contracts
-
-### Location
-
-`protos/auth/auth.proto`, `protos/health.proto`, `protos/realtime/realtime.proto`, and `protos/realtime/realtime_stream.proto`
-
-### `AuthService`
-
-Defines Register, Login, LoginWithMicroservice, Refresh, GetUserData, GetMicroserviceUserData, Logout, and LogoutAllDevices.
-
-### `HealthService.Check()`
-
-Provides the base gRPC health check operation.
-
-### `RealtimeStreamService.Open()`
-
-Creates a bidirectional stream. Each `RealtimeRawJson` message carries the realtime JSON envelope in its `rawJson` field.
-
-## gRPC Server
-
-### Location
-
-`src/transport/grpc/server.js`
-
-### `loadBaseGrpcProto()`
-
-Loads the protobuf contracts through `@grpc/proto-loader` and applies the project options for field names, enums, long values, and oneof messages.
-
-### `registerBaseGrpcServices()`
-
-Registers Auth and Health on `grpc.Server`. Auth calls are wrapped by authentication and logging interceptors.
-
-### `startGrpcServer()`
-
-Creates the gRPC server, registers the base services, invokes the pre-bind hook for realtime streaming, and binds the server to the configured gRPC endpoint.
-
-## Authentication
-
-### Location
-
-`src/transport/grpc/handlers/auth.handler.js`, `src/core/auth/auth.service.js`, and `src/domain/auth/`
-
-### `AuthService.register()`
-
-Normalizes the email and username, checks duplicates, hashes the password, creates the user through the repository, and issues access and refresh tokens.
-
-### `AuthService.login()`
-
-Finds the user by email, verifies the password, updates the last-login value, and issues new access and refresh tokens.
-
-### `AuthService.refresh()`
-
-Validates the refresh token and its session, rotates the token pair, and returns the new authentication response.
-
-### `AuthService.logoutCurrentSession()`
-
-Revokes only the refresh token belonging to the current session.
-
-### `AuthService.logoutAllDevices()`
-
-Revokes every refresh token belonging to the user.
-
-### `getAuthenticatedUserId()`
-
-Uses the user injected by the interceptor when available. Otherwise, it reads the Bearer token from gRPC metadata, verifies it, and extracts the user identifier from the `sub` claim.
-
-## MongoDB and Repositories
-
-### Location
-
-`src/infra/mongo/connection.js`, `src/infra/mongo/models/`, and `src/infra/mongo/repositories/`
-
-### `connectDatabase()`
-
-Creates the Mongoose connection and propagates connection failures to startup.
-
-### `UserRepository`
-
-Handles user creation, lookup by email or username, and last-login updates.
-
-### `RefreshTokenRepository`
-
-Stores, finds, rotates, and revokes refresh tokens.
-
-### `RoomRepository`
-
-Stores Room capacity, type, public status, and Lobby metadata.
-
-## Realtime Core
-
-### Location
-
-`src/realTime/core/realtimeServer.js`
-
-### `RealtimeServer.start()`
-
-Connects transport callbacks to the core handlers for connection, message, close, and error events.
-
-### `RealtimeServer.handleTransportConnection()`
-
-Creates a `RealtimeContext` and a `RealtimeConnection` for each transport connection and registers the connection in `ClientsRegistry`.
-
-### `RealtimeServer.handleTransportMessage()`
-
-Receives the raw message, executes flood protection, parses the envelope, and forwards the valid envelope to the Router.
-
-### `RealtimeServer.dispatchEnvelope()`
-
-Passes the validated envelope to `realtimeRouter`.
-
-### `RealtimeServer.handleTransportClose()`
-
-Executes the close lifecycle, removes the connection from the Registry, and marks its context as closed.
-
-## WebSocket Realtime
-
-### Location
-
-`src/realTime/index.js` and `src/realTime/transport/websocket/`
-
-### `attachRealtime()`
-
-Creates the Registry, RoomManager, Router, flood protection, acknowledgement tracker, and Game Services, then attaches `WebSocketRealtimeTransport` to the shared Realtime Core.
-
-### `WebSocketRealtimeTransport`
-
-Converts the raw WebSocket connection into the internal transport contract and forwards incoming messages and outgoing envelopes.
-
-### `attachRealtimeHeartbeatToContext()`
-
-Starts a heartbeat for each WebSocket connection and closes the connection when the heartbeat timeout is reached.
-
-## gRPC Streaming Realtime
-
-### Location
-
-`src/realTime/transport/grpcStreaming/`
-
-### `attachGrpcStreamingRealtimeCore()`
-
-Creates the gRPC streaming transport, reuses shared Registry and Room dependencies when provided, and registers `RealtimeStreamService` on the main gRPC server.
-
-### `GrpcStreamingRealtimeTransport.handleStream()`
-
-Converts each gRPC RPC stream into a realtime connection and connects its data, end, close, and error events to the core.
-
-### `handleIncomingFrame()`
-
-Reads the `rawJson` field from the incoming frame and passes it to `RealtimeServer.handleTransportMessage()`.
-
-### `sendRaw()`
-
-Writes the outgoing envelope to the same stream inside the `rawJson` field.
-
-## Envelope and Router
-
-### Location
-
-`src/realTime/protocol/` and `src/realTime/router/`
-
-### `parseEnvelope()`
-
-Parses the JSON message and validates fields such as `id`, `type`, `channel`, `room`, and `payload`.
-
-### `serializeEnvelope()`
-
-Converts the internal envelope into JSON that can be sent through WebSocket or gRPC streaming.
-
-### `realtimeRouter()`
-
-Routes messages to Lobby, Chat, Game, Presence, NPC, System, or World handlers according to the envelope type and channel.
-
-### `makeErrorEnvelope()`
-
-Converts parsing, authorization, and internal failures into a standard error envelope and links the error to the original message through `replyTo`.
-
-## Connection Registry and Rooms
-
-### Location
-
-`src/realTime/clientsRegistry.js` and `src/realTime/roomManager.js`
-
-### `ClientsRegistry.addConnection()`
-
-Stores an active connection so Presence and broadcast services can resolve its user and transport state.
-
-### `ClientsRegistry.removeConnectionById()`
-
-Removes a closed connection and prevents stale connections from remaining visible to the runtime.
-
-### `RoomManager.registerPermanentRoom()`
-
-Registers the public Lobby Room and prevents normal automatic cleanup from removing it.
-
-### `RoomManager.join()` and `RoomManager.leave()`
-
-Update Room membership, capacity, and online counters.
-
-## Game Services and Lobby
-
-### `createGameServices()`
-
-Creates Presence and Room State services using the shared Registry and RoomManager.
-
-### `RoomDirectoryService.markUserLeft()`
-
-Updates the Room online count and status after a user leaves.
-
-### `broadcastRoomUpdatedToRealtimeRoom()`
-
-Broadcasts Room changes to the members of that same Room.
-
-## Dedicated Game Server
-
-### Location
-
-`src/gameServerControl/`
-
-### `attachGameServerControl()`
-
-Validates the configuration, creates the runtime, and stores it on the application or startup context.
-
-### `createGameServerControl()`
-
-Combines Ticket Store, Registry, Health Store, Allocator, Session Registry, and Client/Dedicated handlers into one runtime.
-
-### `gameServerAllocator.allocateServer()`
-
-Selects an instance with suitable capacity, health, and Room state.
-
-### `gameSessionRegistry`
-
-Maintains the relationship between the user, Room, Dedicated Server, and active session.
-
-## Tickets and Warm Pool
-
-### `clientGameServerHandler`
-
-Normalizes and rate-limits the client request, selects a server, and issues a connection ticket.
-
-### `gameTicketService.create()`
-
-Creates a short-lived ticket containing `ticketId`, `userId`, `roomId`, `serverId`, and `expiresAt`, then signs it with the internal service secret.
-
-### `gameTicketService.validate()`
-
-Validates expiration, the stored ticket record, the signature, and the user, Room, and server association.
-
-### `gameTicketService.consume()`
-
-Consumes the ticket so the same authorization cannot be replayed.
-
-### Warm Pool
-
-Keeps ready Dedicated instances available before a client request so server allocation and entry latency are reduced.
-
-## Health, JWKS, and Security
-
-### `publicHealthWrapper`
-
-Collects User, Room, Connection, Session, Game Server, CPU, and memory metrics and exposes JSON or HTML health output.
-
-### JWKS Handler
-
-Provides the public key required by consumers to validate JWT signatures.
-
-### TLS Configuration
-
-Loads the TLS certificate and key for secure gateway and endpoint operation. WebGL enters gRPC-Web through Envoy and HTTPS while the internal service contract remains gRPC.
-
-## Realtime Message Flow
+### 3.1 Verified Repository Directory Layout
 
 ```text
-WebSocket or gRPC Stream
-  -> Transport
-  -> RealtimeServer
-  -> Flood Protection
-  -> parseEnvelope()
-  -> Ack Tracker
-  -> realtimeRouter()
-  -> Room / Presence / Game Service
-  -> serializeEnvelope()
-  -> Transport Response
+world-3d-client/
+├── ProjectSettings/                 # Unity 6000.2.6f2 config, URP, OpenXR, AudioManager
+├── Packages/
+│   ├── manifest.json                # 56 UPM packages (URP 17.2, OpenXR 1.15.1, Addressables 2.7.6)
+│   └── packages-lock.json
+├── Assets/
+│   ├── AddressableAssetsData/       # Packed/Fast/PlayMode Addressables builders & schemas
+│   ├── Plugins/
+│   │   ├── GrpcNative/              # Grpc.Core.dll + Windows x86_64 grpc_csharp_ext.dll
+│   │   └── WebGL/                   # RealtimeWebGLWebSocket.jslib, WebSocketWebGL.jslib
+│   ├── Script/                      # Core gameplay: Addressable, Login, Networking, Vehicles (42), Commands (11), Audio, Minimap, DayNight
+│   ├── Scripts/Network_A/           # Auth (6), Core gRPC (11), Realtime (31), DedicatedGameServer (14), GameServer (20), MetaverseDedicatedServer (47), Tests (32)
+│   ├── _Meta/UI/Script/             # Meta_UIAudioManager & UI controllers
+│   ├── Mirror/                      # Mirror Networking runtime & spatial hashing
+│   ├── Scenes/                      # Avatar Selector.unity, Grpc/DedicatedGameServerScene.unity, Grpc_01.unity, Grpc_Webgl.unity
+│   └── Shaders/ & VRTemplateAssets/ # Auto Scroll.shader, FauxBlurURP.shader, Grid.shader, TexturedFresnelStandard.shader
+└── .github/workflows/metarang-core.yml
 ```
 
-## Login to Dedicated Flow
+### 3.2 Exported Symbols & Protocol Surface (AST Ground-Truth)
 
-```text
-Register/Login
-  -> Auth Handler
-  -> AuthService
-  -> UserRepository
-  -> MongoDB
-  -> TokenService
-  -> Access/Refresh Token
+Full `414`-symbol snapshot is archived in `WORLD-OF-METARANG/code-graph/snapshots/repos/world-3d-client.symbols.json`:
 
-Room Join
-  -> GameServerControl Handler
-  -> GameServerAllocator
-  -> Warm Pool or Dedicated Registry
-  -> GameTicketService
-  -> Dedicated Ticket Validation
-  -> Game Session
+| Symbol / Service | Kind | Source File & Line |
+| :--- | :--- | :--- |
+| `MetaRang Unified Governance & CI` | `workflow` | `.github/workflows/metarang-core.yml:5` |
+| `Meta_LoadScene` | `class` | `Assets/Script/Addressable/Meta_LoadScene.cs:7` |
+| `Meta_NetworkBootManager` | `class` | `Assets/Script/Addressable/Meta_NetworkBootManager.cs:15` |
+| `Meta_SceneFlowManager` | `class` | `Assets/Script/Addressable/Meta_SceneFlowManager.cs:14` |
+| `Meta_Authenticator` | `class` | `Assets/Script/Authentication/Meta_Authenticator.cs:11` |
+| `AuthRequestMessage` | `struct` | `Assets/Script/Authentication/Meta_Authenticator.cs:15` |
+| `AuthResponseMessage` | `struct` | `Assets/Script/Authentication/Meta_Authenticator.cs:17` |
+| `Meta_CinemachineInput` | `class` | `Assets/Script/Cinemachine/Meta_CinemachineInput.cs:17` |
+| `Meta_CursorAction` | `class` | `Assets/Script/Core/Runtime/Meta_CursorAction.cs:13` |
+| `Meta_OnPlatformEnable` | `class` | `Assets/Script/Core/Runtime/Meta_OnPlatformEnable.cs:7` |
+| `Meta_SceneManager` | `class` | `Assets/Script/Core/Runtime/Meta_SceneManager.cs:9` |
+| `AutoSceneChange` | `class` | `Assets/Script/Core/Runtime/Meta_SceneManager.cs:38` |
+| `Meta_SpawnManager` | `class` | `Assets/Script/Extentions/Avatar Spawn/Meta_SpawnManager.cs:5` |
+| `CommandResultType` | `enum` | `Assets/Script/Extentions/Command/CommandContext.cs:3` |
+| `CommandContext` | `class` | `Assets/Script/Extentions/Command/CommandContext.cs:10` |
+| `CommandProcessor` | `class` | `Assets/Script/Extentions/Command/CommandProcessor.cs:3` |
+| `DestroyCommand` | `class` | `Assets/Script/Extentions/Command/Commands/DestroyCommand.cs:6` |
+| `FPSCommand` | `class` | `Assets/Script/Extentions/Command/Commands/FPSCommand.cs:4` |
+| `MuteCommand` | `class` | `Assets/Script/Extentions/Command/Commands/MuteCommand.cs:5` |
+| `TeleportCommand` | `class` | `Assets/Script/Extentions/Command/Commands/TeleportCommand.cs:5` |
+| `UnstuckCommand` | `class` | `Assets/Script/Extentions/Command/Commands/UnstuckCommand.cs:6` |
+| `ConsoleCommandSO` | `class` | `Assets/Script/Extentions/Command/ConsoleCommandSO.cs:2` |
+| `ConsoleDatabase` | `class` | `Assets/Script/Extentions/Command/ConsoleDatabase.cs:3` |
+| `ConsoleManager` | `class` | `Assets/Script/Extentions/Command/ConsoleManager.cs:8` |
+| `NetworkCommandExecutor` | `class` | `Assets/Script/Extentions/Command/NetworkCommandExecutor.cs:5` |
+
+---
+
+## 4. Contracts, Protocols & Cross-Repo Bindings Verification
+
+### 4.1 Cross-Repository Contract Verification Matrix
+
+| Peer Repository / Contract | Protocol / Interface | Audit Verification Status |
+| :--- | :--- | :--- |
+| `world-3d-server` | `metaverse.v1.AuthService`, `HealthService`, `RealtimeStreamService.Open` | Aligned (`dev-world-3d.metarang.com:443` gRPC-Web & `:50052` native TLS) |
+| `world-3d-server` (Control Plane) | `GameServerTicketClient` / `DedicatedGameTicketClient` HTTP ticket API | Aligned (single-use join tickets + dedicated room allocation) |
+| `assets-3d-models` | GLB/glTF 2.0 + KTX2/Basis Universal textures + RPM skeleton | DRIFT (`SEC-W3C-01`/`04`: broken `E:/` UnityGLTF path & missing `com.unity.cloud.ktx`) |
+| `world-3d-server` (Voice V4–V8) | WebRTC `offer`/`answer`/`ice` + spatial audio (`Meta XR Audio`/`VME2`) | PARTIAL (signaling constants present; Meta XR Audio / VME2 package not installed) |
+
+### 4.2 Canonical Integration & Protocol Usage Snippet
+
+```csharp
+// Assets/Scripts/Network_A/Core/GrpcNativeUnaryClient.cs & ServerConfig.cs
+// Canonical TLS endpoint resolution for MetaRang 3D gRPC transport:
+var endpoint = ServerConfig.DedicatedGrpcNativeEndpoint; // dev-world-3d.metarang.com:50052 (TLS)
+ChannelCredentials creds = endpoint.UseTls ? new SslCredentials() : ChannelCredentials.Insecure;
+var channel = new Channel(endpoint.Host, endpoint.Port, creds);
+// Production hardening (MR-W3C-02-AUTH-TLS): enforce SslCredentials unconditionally outside UNITY_EDITOR.
 ```
 
-## Summary
+---
 
-The server starts from one central entry point, while responsibilities remain separated across Configuration, Authentication, Persistence, Transport, Realtime, Room, and Dedicated Server layers. API and Realtime logic are shared; platform differences remain inside the transport and gateway boundaries.
+## 5. Exact Install, Sync, Build & Local Verification Commands
 
-For the complete chapter-by-chapter technical explanation, see the [server technical PDF](Metaverse_Server_Technical_Documentation.pdf).
+```bash
+# 1. Verify exact Unity 6 editor version & UPM manifest JSON integrity
+cat ProjectSettings/ProjectVersion.txt
+python3 -m json.tool Packages/manifest.json > /dev/null
+
+# 2. Check for broken local paths or plaintext credential anti-patterns (CI hygiene)
+rg -n "file:E:/|SavedPassword|ChannelCredentials\.Insecure" Packages/manifest.json Assets/Script Assets/Scripts/Network_A
+
+# 3. Headless Unity 6000.2.6f2 batch compilation & EditMode test execution (requires Unity 6 editor)
+unity-editor -batchmode -nographics -projectPath . -runTests -testPlatform EditMode -testResults TestResults.xml -quit
+```
+
+---
+
+## 6. Environment, Build Targets & Runtime Configuration Matrix
+
+| Config Key / Target | Scope / Plane | Operational Role & Security Boundary |
+| :--- | :--- | :--- |
+| `ServerConfig.DedicatedGrpcWebEndpoint` | WebGL / Envoy Proxy | `dev-world-3d.metarang.com:443` (HTTPS TLS); used by Unity WebGL gRPC-Web client. |
+| `ServerConfig.DedicatedGrpcNativeEndpoint` | Windows / Android / Quest 3 | `dev-world-3d.metarang.com:50052` (gRPC TLS); native `Grpc.Core` transport. |
+| `RealtimeConfig.serverUrl` | Realtime Gameplay | Defaults to `ws://127.0.0.1:8080` locally (`wss://dev-world-3d.metarang.com/ws` in staging/prod). |
+| `DedicatedGameTicketClient.controlBaseUrl` | Dedicated Server Allocation | `https://dev-world-3d.metarang.com` — exchanges Bearer accessToken for single-use room ticket. |
+| `ProjectSettings.applicationIdentifier` | Build Targets | Android: `com.metargb.linkedworld`; Standalone/iOS/VisionOS still `com.Default-Company.VR-Template` (`SEC-W3C-04`). |
+
+---
+
+## 7. Zero-Override 4-Gate `ci-actions@v2` Governance & Active Audit Findings
+
+### 7.1 Four Mandatory Zero-Override CI/CD Hard Gates
+
+| Hard Gate | Reusable Workflow (`ci-actions@v2`) | Deterministic Enforcement Scope |
+| :--- | :--- | :--- |
+| Gate 1: `governance` | `reusable-pr-governance.yml@v2` | Validates Conventional Commit PR title, `Signed-off-by` DCO commit footer, `Citizen-ID` (`HM-\d{4,10}`), `Task-UID`, and `Closes WORLD-OF-METARANG/<repo>#<num>` linkage. |
+| Gate 2: `auto-ci` + `domain-pr-gates` | `reusable-auto-ci.yml@v2` & `reusable-domain-pr-gates.yml@v2` | Runs stack detection, JSON/YAML/schema validation, native unit/selftest suites, and 3D v5 asset analysis gates (`gate-3d-v5-analysis`) with strict LF line endings. |
+| Gate 3: `security-gate` | `reusable-security-gate.yml@v2` | Executes Gitleaks secret scanning, Semgrep SAST, Trivy dependency/CVE scanning, 40-char Action SHA pinning enforcement, and AI Red-Team review under Zero-Override policy. |
+| Gate 4: `ai-spec-gate` | `reusable-ai-spec-gate.yml@v2` | Audits line-by-line PR diff compliance against the linked `task-hub` mandatory specification and bilingual `docs/tasks/<TASK-UID>/README.md` handoff deliverable. |
+
+### 7.2 Active Security & Architecture Audit Watchlist (`AUDIT-v2026.12.19-R3`)
+
+| Finding ID | Severity | File:Line Anchor | Verified Forensic Evidence |
+| :--- | :---: | :--- | :--- |
+| `SEC-W3C-01` | **CRITICAL** | `Packages/manifest.json:26` | **Hardcoded Windows absolute developer path for UnityGLTF breaks reproducible builds & CI** — `org.khronos.unitygltf` resolves to `file:E:/Meta RGB/Packages/UnityGLTF-release-2.15.0/UnityGLTF-release-2.15.0`, guaranteeing Unity Package Manager resolution failure on every Linux CI runner, macOS workstation, or external open-source contributor machine. |
+| `SEC-W3C-02` | **CRITICAL** | `Assets/Script/Login/Runtime/Meta_LoginManager.cs:87-107` | **Plaintext password persistence in Unity PlayerPrefs** — `Meta_LoginManager.cs` reads and writes raw citizen passwords in plaintext via `PlayerPrefs.SetString("SavedPassword", PasswordInput.text)` (stored unencrypted in Windows Registry / macOS plist / Android XML / browser IndexedDB). |
+| `SEC-W3C-03` | **HIGH** | `Assets/Scripts/Network_A/Core/GrpcNativeUnaryClient.cs:127; Assets/Scripts/Network_A/Realtime/Transport/GrpcStreaming/GrpcStreamingRealtimeTransport.cs:284-287; Assets/Scripts/Network_A/Auth/ServerConfig.cs:24,71,183; Assets/Scripts/Network_A/Realtime/Core/RealtimeConfig.cs:9,38,132` | **Insecure plaintext gRPC (`ChannelCredentials.Insecure`) & `ws://` downgrade defaults plus legacy `irpsc.com` endpoints** — Native unary and streaming gRPC clients silently fall back to `ChannelCredentials.Insecure` whenever `UseTls` is false or URI begins with `http://`/`grpc://`; `RealtimeConfig` defaults to `ws://127.0.0.1:8080`, and `Meta_AutoStart.cs:35,44` / `Meta_LoginManager.cs:163,168` hardcode legacy `3ddevelop.irpsc.com` and `accounts.irpsc.com`. |
+| `SEC-W3C-04` | **HIGH** | `Packages/manifest.json:1-70; ProjectSettings/ProjectSettings.asset` | **Missing KTX2/Basis Universal transcoder, missing Meta XR Audio / VME2 spatializer, and template bundle IDs** — Zero `com.unity.cloud.ktx` (KTX2/Basis Universal) or Meta XR Audio SDK / VME2 spatializer dependencies exist in `Packages/manifest.json`; Standalone, VisionOS, and iOS `applicationIdentifier` entries still retain `com.Default-Company.VR-Template`. |
+| `SEC-W3C-05` | **HIGH** | `.github/workflows/metarang-core.yml:16-36; Assets/Scripts/Network_A/Tests/` | **Zero automated NUnit EditMode/PlayMode tests & CI sequential AI queue violation** — All 35 test scripts under `Assets/Scripts/Network_A/Tests/` are manual MonoBehaviour smoke controllers (`0` `[Test]`/`[UnityTest]` methods); `.github/workflows/metarang-core.yml` sets `ai-spec-gate.needs: [governance]` instead of `[governance, security-gate]` and uses broad top-level `write` permissions. |
+
+---
+
+## 8. `task-hub` Issue-First Workflow, XP Attribution & 5 Governance Vaults
+
+Every engineering or documentation change across the 40-repository **World of MetaRang** ecosystem follows a strict single-point-of-entry lifecycle governed by `WORLD-OF-METARANG/task-hub`. Direct pushes to `main` are forbidden. Contributors resolve an approved `Task-UID` under `task-hub`, attach the target repository sub-issue via GitHub's native Sub-Issues API before pushing any branch, sign every commit with DCO (`git commit -s`), document deliverables in bilingual `docs/tasks/<TASK-UID>/README.md`, and submit a Pull Request using the 4-section bilingual XP Ledger template. Upon squash-merge, `task-hub` automatically computes verified engineering XP, updates the contributor's international open-source resume, and broadcasts a signed 11-field receipt to the repository's Bale working group.
+
+**Synchronized 5-Vault Governance Archive (`AUDIT-v2026.12.19-R3`):**
+- **Vault 1 (`audit-engine`):** `catalog/3d-spatial-unity/world-3d-client/FORENSIC_DOSSIER.md` & `technical-analysis.json` (`v2.3.0`)
+- **Vault 2 (`code-graph`):** `snapshots/repos/world-3d-client.symbols.json` (`414` symbols)
+- **Vault 3 (`repo-topology`):** `topology/agents-guides/world-3d-client.GEMINI.md` (mirrored to root `GEMINI.md`)
+- **Vault 4 (`executive-specs`):** `architecture/dossiers/3d-spatial-unity/world-3d-client-charter.md`
+- **Vault 5 (`metarang-media`):** `geo-dossiers/world-3d-client.md` (`Schema.org/SoftwareSourceCode`)
