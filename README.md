@@ -1,15 +1,18 @@
 <!-- METARANG-7LANG-HEADER-START -->
-<div dir="ltr" lang="en-US" itemscope itemtype="https://schema.org/SoftwareSourceCode">
+<!-- METARANG-DOC-REV: 2026-12-20T20:32:07Z | af60c7963bb9 -->
+<div itemscope itemtype="https://schema.org/SoftwareSourceCode">
   <meta itemprop="name" content="WORLD-OF-METARANG / world-3d-client" />
   <meta itemprop="codeRepository" content="https://github.com/WORLD-OF-METARANG/world-3d-client" />
   <meta itemprop="programmingLanguage" content="C# (Unity 6000.2.6f2), URP 17.2.0, OpenXR 1.15.1, Native gRPC, WebGL JSlib, HLSL" />
   <meta itemprop="version" content="AUDIT-v2026.12.19-R3" />
   <meta itemprop="inLanguage" content="en-US" />
+</div>
 
 ![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **Official Languages (7/7):** [English](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/README.md) · [فارسی](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.fa.md) · [العربية](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.ar.md) · [Русский](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.ru.md) · [简体中文](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.zh.md) · [Türkçe](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.tr.md) · [日本語](https://github.com/WORLD-OF-METARANG/world-3d-client/blob/main/docs/i18n/README.ja.md)
-> **Governance Role (`3d-spatial-unity` · `REPO-028`):** Multi-platform **Unity 6 (`6000.2.6f2`, URP `17.2.0`)** 3D Metaverse client serving Windows Standalone, Android/Quest 3 OpenXR (`1.15.1`, `androidxr-openxr 1.0.1`, `AR Foundation 6.2.0`, `XR Interaction Toolkit 3.2.1`, `XR Hands 1.6.1`), and Browser WebGL via dual transport stacks (Native gRPC + Bidirectional gRPC Streaming `RealtimeStreamService.Open`, WebGL `.jslib` WebSocket bridges, and Mirror Networking), Addressables `2.7.6` dynamic scene streaming, Ready Player Me avatars, RTL TextMeshPro `3.4.5`, vehicles, minimap, day-night cycle, and dedicated game server ticket handshakes.
+
+> **Architectural Role (`3d-spatial-unity` · `REPO-028`):** Modular server infrastructure and Unity 3D project for Metaverse Rang, featuring real-time gameplay, identity management, and dedicated server allocation.
 <!-- METARANG-7LANG-HEADER-END -->
 
 # `WORLD-OF-METARANG / world-3d-client` (Unity 6 Multi-Platform 3D & OpenXR Metaverse Client)
@@ -215,5 +218,3 @@ Every engineering or documentation change across the 40-repository **World of Me
 - **Vault 3 (`repo-topology`):** `topology/agents-guides/world-3d-client.GEMINI.md` (mirrored to root `GEMINI.md`)
 - **Vault 4 (`executive-specs`):** `architecture/dossiers/3d-spatial-unity/world-3d-client-charter.md`
 - **Vault 5 (`metarang-media`):** `geo-dossiers/world-3d-client.md` (`Schema.org/SoftwareSourceCode`)
-
-</div>
