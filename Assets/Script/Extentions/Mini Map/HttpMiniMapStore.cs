@@ -21,9 +21,9 @@ namespace Meta
     /// WRITE is fire-and-forget: a PUT does not need an answer to keep the local settings correct,
     /// and the local PlayerPrefs store remains the source of truth until the service is live.
     /// </summary>
-    public class HttpMiniMapStore : IMiniMapCitizenStore, IMiniMapCitizenStoreAsync
+    public class HttpMiniMapStore : IMiniMapCitizenStore, IMiniMapCitizenStoreAsync, IMiniMapCitizenSaveAsync
     {
-        [Tooltip("Base URL of the settings service, e.g. http://127.0.0.1:8787. Empty = disabled.")]
+        [Tooltip("Base URL of the settings service, e.g. http://127.0.0.1:8788. Empty = disabled.")]
         public string BaseUrl = "";
 
         [Tooltip("Seconds before a PUT is abandoned. 0 = default (10 s).")]
@@ -79,12 +79,48 @@ namespace Meta
 
             string url = BuildGetUrl(environmentId, citizenId);
             HttpRunner.Start(url, null, null, ContentType, TimeoutSeconds,
-                (payload, ok) =>
+                (payload, ok, statusCode, error) =>
                 {
                     MiniMapCitizenSettings parsed = MiniMapCitizenSettings.Default;
-                    if (ok && !string.IsNullOrEmpty(payload))
-                        PlayerPrefsMiniMapStore.TryParse(payload, citizenId, out parsed);
-                    onLoaded(parsed, ok);
+                    bool parsedOk = false;
+
+                    if (ok)
+                    {
+                        // A 2xx with an empty/corrupt/unsupported body is NOT a successful restore:
+                        // reporting it as ok would apply Default (radar off) as if the citizen had
+                        // deliberately chosen it. Treat it exactly like a miss.
+                        if (string.IsNullOrWhiteSpace(payload))
+                        {
+                            Debug.LogWarning($"[MiniMap] Restore MISS citizen='{citizenId}' place='{environmentId}' " +
+                                             $"status={statusCode} reason=empty_response");
+                        }
+                        else
+                        {
+                            parsedOk = PlayerPrefsMiniMapStore.TryParse(payload, citizenId, out parsed);
+                            if (parsedOk)
+                            {
+                                Debug.Log($"[MiniMap] Restore OK citizen='{citizenId}' place='{environmentId}' " +
+                                          $"status={statusCode} -> {parsed}");
+                            }
+                            else
+                            {
+                                Debug.LogWarning($"[MiniMap] Restore MISS citizen='{citizenId}' place='{environmentId}' " +
+                                                 $"status={statusCode} reason=invalid_or_unsupported_json");
+                            }
+                        }
+                    }
+                    else if (statusCode == 404)
+                    {
+                        Debug.Log($"[MiniMap] Restore MISS citizen='{citizenId}' place='{environmentId}' " +
+                                  "status=404 reason=first_run");
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[MiniMap] Restore HTTP ERROR citizen='{citizenId}' place='{environmentId}' " +
+                                         $"status={statusCode} error='{error}'");
+                    }
+
+                    onLoaded(parsed, parsedOk);
                 });
         }
 
@@ -99,9 +135,31 @@ namespace Meta
             if (string.IsNullOrEmpty(citizenId)) return false;
 
             MiniMapCitizenSettings stamped = settings.Stamp(citizenId);
-            HttpRunner.Start(BuildPutUrl(environmentId, citizenId), JsonUtility.ToJson(stamped), "PUT",
-                             ContentType, TimeoutSeconds, null);
+            SaveAsync(environmentId, citizenId, stamped, null);
             return true;
+        }
+
+        public void SaveAsync(string environmentId, string citizenId, MiniMapCitizenSettings settings,
+                              Action<bool, long, string> onDone)
+        {
+            if (!Enabled)
+            {
+                WarnDisabledOnce();
+                onDone?.Invoke(false, 0, "store_disabled");
+                return;
+            }
+            if (string.IsNullOrEmpty(citizenId))
+            {
+                onDone?.Invoke(false, 0, "missing_citizen_id");
+                return;
+            }
+
+            MiniMapCitizenSettings stamped = settings.Stamp(citizenId);
+            HttpRunner.Start(BuildPutUrl(environmentId, citizenId), JsonUtility.ToJson(stamped), "PUT",
+                             ContentType, TimeoutSeconds, (payload, ok, statusCode, error) =>
+                             {
+                                 onDone?.Invoke(ok, statusCode, ok ? null : error);
+                             });
         }
 
         // ------------------------------------------------------------------ URLs
@@ -130,7 +188,7 @@ namespace Meta
         private sealed class HttpRunner : MonoBehaviour
         {
             public static void Start(string url, string body, string method, string contentType, int timeout,
-                                     Action<string, bool> onDone)
+                                     Action<string, bool, long, string> onDone)
             {
                 var go = new GameObject("~MiniMapHttpRunner")
                 {
@@ -141,13 +199,13 @@ namespace Meta
             }
 
             private void Run(string url, string body, string method, string contentType, int timeout,
-                             Action<string, bool> onDone)
+                             Action<string, bool, long, string> onDone)
             {
                 StartCoroutine(RunRoutine(url, body, method, contentType, timeout, onDone));
             }
 
             private System.Collections.IEnumerator RunRoutine(string url, string body, string method, string contentType,
-                                                             int timeout, Action<string, bool> onDone)
+                                                             int timeout, Action<string, bool, long, string> onDone)
             {
                 UnityWebRequest request = string.IsNullOrEmpty(method)
                     ? UnityWebRequest.Get(url)
@@ -164,18 +222,43 @@ namespace Meta
 
                 bool ok = false;
                 string payload = null;
+                long statusCode = 0;
+                string errorText = null;
+
+                // NOTE: C# forbids 'yield return' inside a try block that has a 'catch' (CS1626).
+                // A try/finally (no catch) around a yield is legal, so the yield lives here and the
+                // exception-prone synchronous post-processing is wrapped in its own inner try/catch.
                 try
                 {
+                    // ---- yield is NOT inside any try/catch ----
                     yield return request.SendWebRequest();
-                    ok = request.result == UnityWebRequest.Result.Success;
-                    if (ok)
+
+                    // Everything below is plain synchronous code (runs after the await), so it is
+                    // safe to wrap it in a try/catch without violating the yield rule.
+                    try
                     {
-                        // Read the body BEFORE Dispose, otherwise downloadHandler is already gone.
-                        payload = request.downloadHandler != null ? request.downloadHandler.text : null;
+                        statusCode = request.responseCode;
+                        ok = request.result == UnityWebRequest.Result.Success;
+                        if (ok)
+                        {
+                            // Read the body BEFORE Dispose, otherwise downloadHandler is already gone.
+                            payload = request.downloadHandler != null ? request.downloadHandler.text : null;
+                        }
+                        else
+                        {
+                            errorText = request.error;
+                            // 404 is the NORMAL first-run answer (no document stored yet): it must not
+                            // look like an error. Genuine transport/server failures still warn.
+                            if (request.responseCode != 404)
+                                Debug.LogWarning($"[MiniMap] Settings request '{request.url}' failed: " +
+                                                 $"status={request.responseCode} error='{request.error}'");
+                        }
                     }
-                    else
+                    catch (Exception e)
                     {
-                        Debug.LogWarning($"[MiniMap] Settings request '{request.url}' failed: {request.error}");
+                        ok = false;
+                        errorText = e.Message;
+                        Debug.LogWarning($"[MiniMap] Settings request '{url}' post-processing failed: {e.Message}");
                     }
                 }
                 finally
@@ -183,10 +266,16 @@ namespace Meta
                     request.Dispose();
                 }
 
-                onDone?.Invoke(payload, ok);
-
-                // One request per runner object: clean up as soon as this coroutine is done.
-                Destroy(this);
+                try
+                {
+                    onDone?.Invoke(payload, ok, statusCode, errorText);
+                }
+                finally
+                {
+                    // One request per runner object: destroy the hidden host GO too, not just the
+                    // component, otherwise every save/load leaks an empty DontDestroyOnLoad object.
+                    Destroy(gameObject);
+                }
             }
         }
     }

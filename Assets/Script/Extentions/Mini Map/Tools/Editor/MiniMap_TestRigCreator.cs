@@ -69,7 +69,7 @@ namespace Meta.EditorTools
             CleanupGhostMiniMaps();
             MiniMap_ControlPanel_Setup.CleanupExtraEventSystems();
             MiniMap_ControlPanel_Setup.BuildOrSelect(forceRecreate);
-            Debug.Log($"[MiniMap] Setup complete: Platform=Windows, IsEnabled=true, " +
+            Debug.Log($"[MiniMap] Setup complete: Platform=Windows, IsEnabled=false (first-run default OFF), " +
                       $"CitizenId='{DEFAULT_CITIZEN_ID}' (player), EnvironmentId='{DEFAULT_ENVIRONMENT_ID}' (place).");
         }
 
@@ -167,9 +167,9 @@ namespace Meta.EditorTools
             miniMap.RotateWithPlayer = false;   // north-up radar; centre blip rotates with yaw
             miniMap.Target = null;
 
-            // Radar ON by default for the test/production rig: pressing Play must SHOW the radar.
-            // A stored citizen preference (radar OFF) is applied later by the normal restore.
-            miniMap.IsEnabled = true;
+            // FIRST-RUN DEFAULT: radar OFF. A fresh scene/player must start hidden; only a stored
+            // citizen preference (radarEnabled=true) turns it back on during Start restore.
+            miniMap.IsEnabled = false;
 
             SetField(miniMap, "_platform", PlatformType.Windows);   // never "Unknow" in a fresh rig
 
@@ -309,7 +309,7 @@ namespace Meta.EditorTools
         ///  * missing camera / RT / RawImage / blip references
         ///  * Platform = Unknow                -> Windows (PC drives the RadarCard, never VR-only)
         ///  * swapped citizid/environment ids  -> citizen = PLAYER, environment = PLACE
-        ///  * IsEnabled=false with nothing stored -> ON (so Play actually shows the radar)
+        ///  * IsEnabled=true with nothing stored -> OFF (first-run DEFAULT-OFF contract)
         ///  * ghost duplicate Meta_MiniMap on the control runner (it swallowed the ON/OFF wiring)
         /// </summary>
         internal static void RepairRig(GameObject rigRoot)
@@ -426,11 +426,12 @@ namespace Meta.EditorTools
             }
             else
             {
-                // Nothing stored: the ON default must survive Play (Start keeps serialized state).
-                if (!miniMap.IsEnabled)
+                // Nothing stored: the first-run DEFAULT-OFF contract must be written to the scene,
+                // not just enforced at runtime, so Edit-mode inspectors match Play.
+                if (miniMap.IsEnabled)
                 {
-                    miniMap.IsEnabled = true;
-                    Debug.Log("[MiniMap] Repair: no stored preferences - IsEnabled set to true so Play shows the radar.");
+                    miniMap.IsEnabled = false;
+                    Debug.Log("[MiniMap] Repair: no stored preferences - IsEnabled set to false (default OFF).");
                 }
             }
 

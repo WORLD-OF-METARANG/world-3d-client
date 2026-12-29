@@ -10,12 +10,19 @@ npm start
 # http://127.0.0.1:8788/health
 ```
 
-Unity `BaseUrl` = `http://127.0.0.1:8788`. Wiring: `SetEnvironmentId(place)` +
-`SetCitizenId(player)` from the lobby bootstrap (never swapped), play, the
-`Save` fires on leave and on explicit toggles via the debounced store.
+Unity `BaseUrl` = `http://127.0.0.1:8788` (the module-local bundle defaults to that port). Wiring:
+`SetEnvironmentId(place)` + `SetCitizenId(player)` from the lobby bootstrap (never swapped), play,
+the `Save` fires on leave and on explicit toggles via the debounced store.
 Module-specific curl examples: see `Server/README.md` (minimap endpoints only).
 Optional one-click Editor check: `Tools → Meta → Run Full Module E2E Test`
 (shared launcher is part of this branch under `Meta_Modules_RuntimeTest`).
+
+## First-run default (IMPORTANT)
+A fresh citizen / wiped store always boots **radar OFF and HUD hidden**, even when the scene was
+saved with `IsEnabled = 1`. The default-OFF decision is applied **before** any restore, including
+while an asynchronous HTTP restore is still in flight, so a stale scene value can never flash the
+map on. Only a citizen document with `"radarEnabled": true` turns it back on. This is enforced in
+`Meta_MiniMap.Start`, `OnEnable`, `SetCitizenId`, `SetEnvironmentId` and `Setup` repair.
 
 ## Quick Start (citizen preferences)
 | | |
@@ -67,19 +74,29 @@ miniMap.CitizenStore = new MyNodeBackedStore();     // GET / PUT the JSON above
 ```
 
 ### Node service (HTTP BaseUrl)
-The shared store lives in `tools/meta-environment-json-server` (`npm install && npm start`,
-default `http://127.0.0.1:8788`). Enable it on the component:
+The module ships its own bundle in `Assets/Script/Extentions/Mini Map/Server`
+(`npm install && npm start`, default `http://127.0.0.1:8788`). Enable it on the component:
 
 | Field | Value |
 |-------|-------|
 | `Use Http Citizen Store` | `true` |
 | `Http Base Url` | `http://127.0.0.1:8788` (no trailing slash) |
 
+It can also be configured from code before/after the rig starts:
+```csharp
+miniMap.UseHttpCitizenStore = true;
+miniMap.HttpBaseUrl = "http://127.0.0.1:8788";
+miniMap.PersistCitizenSettings = true;
+```
+
 With that set, every save / load flow hits the JSON tree on disk
-(`data/environments/{place}/minimap/{citizen}.json`) exactly as documented in that folder's
-README. `TryLoadCitizenSettings()` fires the async read automatically and applies the response on
-the main thread; a stale response after an id change is dropped. Leaving the fields defaults to
-the offline `PlayerPrefsMiniMapStore` — no code change either way.
+(`Server/data/environments/{place}/minimap/{citizen}.json`). `TryLoadCitizenSettings()` fires the
+async read automatically and applies the response on the main thread; a stale response after an id
+change is dropped, and an explicit ON/OFF pressed while the read is in flight wins over the
+stored snapshot (the late response is discarded and the local choice is saved). A 404 means
+"no document yet" (normal first run, no warning); an unparseable body is treated as a miss, so it
+keeps DEFAULT OFF instead of pretending the citizen chose OFF.
+Leaving the fields defaults to the offline `PlayerPrefsMiniMapStore` — no code change either way.
 
 ### API (stable names)
 ```csharp
@@ -164,11 +181,12 @@ is saved first, then the new one's preferences are applied immediately.
 4. **Stop Play, then Play again.**
 5. Expected: `[MiniMap] Loaded citizen settings for qa_citizen_1 (place 'lobby_1', store PlayerPrefs) -> ...`
    and the radar is already ON at the same ortho size, without touching a button.
-6. Change the citizen id to `qa_citizen_2` and repeat → that citizen starts from the scene defaults
-   (each citizen has its own key, and each place has its own key).
-7. Change **Environment Id** to `lobby_2` → same citizen, different place, separate settings.
-8. With **Use Http Citizen Store** + the Node service up: the log reads `store Http` and the same
-   flow writes/reads `tools/meta-environment-json-server/data/environments/lobby_1/minimap/qa_citizen_1.json`.
+6. Change the citizen id to `qa_citizen_2` and repeat → that citizen starts **OFF/hidden** (each
+   citizen has its own key, and each place has its own key).
+7. Change **Environment Id** to `lobby_2` → same citizen, different place, starts OFF/hidden until
+   that place has its own saved document.
+8. With **Use Http Citizen Store** + the module Node service up: the log reads `store Http` and the
+   same flow writes/reads `Assets/Script/Extentions/Mini Map/Server/data/environments/lobby_1/minimap/qa_citizen_1.json`.
 
 ## Overview
 Minimap system for multiplayer games using Mirror networking. Follows local player with zoom, rotation, and platform-specific UI support.
@@ -192,16 +210,19 @@ Minimap system for multiplayer games using Mirror networking. Follows local play
 | `Offset` | Vector3 | Camera offset from target |
 | `FollowSpeed` | float | Lerp speed for position following |
 | `RotateWithPlayer` | bool | Whether minimap rotates with player |
-| `IsEnabled` | bool | Toggle minimap visibility |
+| `IsEnabled` | bool | Toggle minimap visibility (first run defaults to OFF) |
 | `MinZoom` | float | Minimum zoom level |
 | `MaxZoom` | float | Maximum zoom level |
+| `PersistCitizenSettings` | bool | Load/save this citizen's preferences |
+| `UseHttpCitizenStore` | bool | Use the HTTP store instead of PlayerPrefs |
+| `HttpBaseUrl` | string | Settings service root, e.g. `http://127.0.0.1:8788` |
 
 ### Public Methods
 ```csharp
 void ToggleMiniMap(bool enable)    // Enable/disable minimap UI
 void ZoomInButton()                 // Zoom in by fixed step
 void ZoomOutButton()                // Zoom out by fixed step
-void SetZoomValue(float value)      // Set zoom directly (0-1 normalized)
+void SetZoomValue(float value)      // Set zoom directly in world units (clamped to Min/Max)
 void ZoomIn(float deltaTime)        // Continuous zoom in (scroll wheel)
 void ZoomOut(float deltaTime)       // Continuous zoom out (scroll wheel)
 ```
@@ -231,28 +252,40 @@ None - uses direct method calls for UI integration.
    - `ZoomOutButton()` for zoom out
 
 ## Network Behavior
-- Automatically finds `NetworkClient.localPlayer` on Start
+- Resolves the local player through A0 G7 controller → A1 `Local_Player*` → A2 `Dedicated_Players*`
+  → A3 Network_A sender → A4 `NetworkClient.localPlayer` (only when Mirror is active)
 - Re-assigns target on respawn (detects localPlayer change)
+- Follows in world space; never parents the rig to the player
 - No infinite Invoke loops - uses timed check in LateUpdate
 - Survives player destroy/spawn cycles
+- `MonoBehaviour` only: no `NetworkBehaviour`, no required `NetworkIdentity`
 
 ## Testing
-Run unit tests: `Assets/Tests/MiniMap/Meta_MiniMap_UnitTests.cs`
-Run integration tests: `Assets/Tests/Integration/MiniMap_IntegrationTests.cs`
+This module currently has **no committed Unity Test Framework suites** under `Assets/Tests/**`.
+Use the built-in Editor tooling instead:
 
-### Test Checklist
-- [ ] Spawn player → minimap assigns target and follows
-- [ ] Respawn → minimap reconnects to new player
-- [ ] Toggle ON/OFF → panels show/hide correctly
-- [ ] Zoom buttons → orthographicSize stays in Min/Max range
+1. `Tools → Meta → MiniMap → Setup` repairs the rig and writes `IsEnabled=false` when nothing is stored.
+2. `Tools → Meta → MiniMap → Show Control UI` opens the Play-mode control card.
+3. `Tools → Meta → MiniMap → Diagnose Play` enters Play, samples the rig, forces ON → OFF → ON, writes
+   `%TEMP%/MetaMiniMapDiagnoseReport.txt`, and exits Play automatically.
+4. `Assets/Script/Extentions/Mini Map/Server/e2e-smoke.ps1` (`npm run test:e2e`) checks the HTTP contract.
+
+### Manual Play checklist
+- [ ] Fresh citizen/store → radar hidden, control card reads OFF
+- [ ] Stored `radarEnabled=true` → radar visible after restore
+- [ ] Spawn player → minimap assigns target and follows in world space
+- [ ] Respawn → minimap reconnects to the new player
+- [ ] Toggle OFF → panel disappears immediately (no fade-out ghost frame)
+- [ ] Zoom +/- with no local player → `orthographicSize` changes immediately
 - [ ] No localPlayer → no crash, no infinite invoke
 - [ ] Pause/Resume → handles timeScale=0 gracefully
 - [ ] Disable/enable GameObject → no state leak
 
 ## Known Limitations
-- Requires Mirror Networking for auto-target assignment
+- Mirror is only the A4 fallback; other resolve paths work without an active NetworkClient
 - VR support requires XR plugin setup
 - WebGL platform detection uses user-agent heuristics
+- HTTP reads are async: the radar stays OFF until the response arrives (by design)
 
 ## Changelog
 ### v2.0 (Current)

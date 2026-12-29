@@ -1,5 +1,6 @@
 #if UNITY_EDITOR
 using UnityEngine;
+using UnityEngine.Events;
 using UnityEngine.UI;
 using UnityEditor;
 using UnityEditor.Events;
@@ -21,6 +22,7 @@ namespace Meta.EditorTools
     ///
     /// Every button carries a tooltip explaining what it really does.
     /// Invoked by Tools/Meta/CameraForce/Setup - no separate menu item, no duplicate HUD.
+    /// The card always targets a non-player camera; a camera tagged MainCamera is never used.
     /// </summary>
     public static class CameraForce_ControlPanel_Setup
     {
@@ -32,7 +34,7 @@ namespace Meta.EditorTools
 
         private const float CARD_WIDTH = 220f;
         private const float CARD_HEIGHT = 166f;
-        private static readonly Vector2 CARD_POS = new Vector2(20f, 356f);   // bottom-left stack, slot 2 (above the 190-tall DayNight card)
+        private static readonly Vector2 CARD_POS = new Vector2(-20f, -20f);  // TOP-RIGHT corner
         private static readonly Vector2 TOOLTIP_SIZE = new Vector2(200f, 40f);
 
         // Button labels are the single source of truth for both the chips and the runtime lookup.
@@ -52,67 +54,295 @@ namespace Meta.EditorTools
 
             if (forceRecreate)
             {
-                var oldRoot = GameObject.Find(ROOT_NAME);
-                var oldHud = GameObject.Find(HUD_NAME);
+                var oldRoot = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);
+                var oldHud = MetaModuleTestUI_Menus.FindObject(HUD_NAME);
                 if (oldRoot != null) Undo.DestroyObjectImmediate(oldRoot);
                 if (oldHud != null) Undo.DestroyObjectImmediate(oldHud);
             }
 
-            var root = GameObject.Find(ROOT_NAME);
-            if (root != null)
+            bool created = false;
+            var root = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);   // inactive-aware
+            if (root == null)
             {
-                Selection.activeGameObject = root;
-                Debug.Log($"[CameraForceControl] Control card already present: {ROOT_NAME}. " +
-                          "Alt+click Setup to rebuild it with the new labels.");
-                return;
+                root = new GameObject(ROOT_NAME);
+                Undo.RegisterCreatedObjectUndo(root, "Create CameraForce Control Runner");
+                created = true;
             }
 
-            root = new GameObject(ROOT_NAME);
-            Undo.RegisterCreatedObjectUndo(root, "Create CameraForce Control Runner");
+            var runner = root.GetComponent<CameraForce_ControlPanel>();
+            if (runner == null)
+                runner = Undo.AddComponent<CameraForce_ControlPanel>(root);
 
-            var panelTool = Undo.AddComponent<CameraForce_ControlPanel>(root);
-            panelTool.ButtonsWiredExternally = true;
+            // Kept for old serialized scenes; the runtime now checks listeners instead of trusting it.
+            runner.ButtonsWiredExternally = true;
 
-            CreateHUD(root);
+            EnsureCard();
+            RepairRunner(root);
+            RepositionCardTopRight();
+
+            // Test control UI must never ship visible (it would stack with the other module cards).
+            MetaModuleTestUI_Menus.ApplyDefaultHidden(ROOT_NAME, HUD_NAME);
 
             Selection.activeGameObject = root;
             EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
-            Debug.Log($"[CameraForceControl] Created {ROOT_NAME}. " +
-                      "Card: Enable / Disable + Default (0) / Alt (1), each with a tooltip.");
+            Debug.Log(created
+                ? $"[CameraForceControl] Created {ROOT_NAME} top-right, hidden by default. " +
+                  "Card: Enable / Disable + Default (0) / Alt (1), each with a tooltip."
+                : $"[CameraForceControl] Control card already present - card and listeners re-wired, hidden by default. " +
+                  "Show: Tools/Meta/CameraForce/Show Control UI.");
         }
 
-        private static void CreateHUD(GameObject root)
+        /// <summary>
+        /// Ensures the production HUD canvas and exactly one card panel exist. Reuses an existing
+        /// card instead of creating a duplicate beside it.
+        /// </summary>
+        private static void EnsureCard()
         {
-            var canvasGO = GameObject.Find(HUD_NAME);
-            if (canvasGO == null)
+            var hud = MetaModuleTestUI_Menus.FindObject(HUD_NAME);
+            if (hud != null && hud.GetComponent<Canvas>() == null)
             {
-                canvasGO = new GameObject(HUD_NAME);
-                Undo.RegisterCreatedObjectUndo(canvasGO, "Create CameraForce Control HUD Canvas");
-                var canvas = canvasGO.AddComponent<Canvas>();
+                Debug.LogError($"[CameraForceControl] '{HUD_NAME}' exists but is not a Canvas. " +
+                               "Move it out of the way and run Setup again.");
+                return;
+            }
+
+            if (hud == null)
+            {
+                hud = new GameObject(HUD_NAME);
+                Undo.RegisterCreatedObjectUndo(hud, "Create CameraForce Control HUD Canvas");
+                var canvas = hud.AddComponent<Canvas>();
                 canvas.renderMode = RenderMode.ScreenSpaceOverlay;
                 canvas.sortingOrder = 300;
-                canvasGO.AddComponent<CanvasScaler>();
-                canvasGO.AddComponent<GraphicRaycaster>();
+                hud.AddComponent<CanvasScaler>();
+                hud.AddComponent<GraphicRaycaster>();
             }
 
-            // Never create a second EventSystem.
-            if (UnityEngine.EventSystems.EventSystem.current == null)
+            EnsureEventSystem();
+
+            if (hud.transform.Find(PANEL_NAME) == null)
+                CreatePanel(hud.transform);
+        }
+
+        private static void EnsureEventSystem()
+        {
+            // Include inactive objects: EventSystem.current is null in Edit mode even when a valid
+            // (possibly inactive) EventSystem already exists. Creating a second one spams warnings.
+            if (Object.FindFirstObjectByType<UnityEngine.EventSystems.EventSystem>(
+                    FindObjectsInactive.Include) != null)
             {
-                var es = new GameObject("EventSystem");
-                Undo.RegisterCreatedObjectUndo(es, "Create EventSystem");
-                es.AddComponent<UnityEngine.EventSystems.EventSystem>();
-                var inputMod = System.Type.GetType(
-                    "UnityEngine.InputSystem.UI.InputSystemUIInputModule, Unity.InputSystem")
-                    ?? System.Type.GetType("UnityEngine.EventSystems.StandaloneInputModule, UnityEngine.UI");
-                if (inputMod != null) es.AddComponent(inputMod);
+                return;
             }
 
+            var es = new GameObject("EventSystem");
+            Undo.RegisterCreatedObjectUndo(es, "Create EventSystem");
+            es.AddComponent<UnityEngine.EventSystems.EventSystem>();
+            var inputMod = System.Type.GetType(
+                "UnityEngine.InputSystem.UI.InputSystemUIInputModule, Unity.InputSystem")
+                ?? System.Type.GetType("UnityEngine.EventSystems.StandaloneInputModule, UnityEngine.UI");
+            if (inputMod != null) es.AddComponent(inputMod);
+        }
+
+        /// <summary>
+        /// Repair the WIRING and PERSISTENT LISTENERS (no card creation): runner component refs to
+        /// the real card buttons and to the REAL non-player CameraForceRenderByIndex / Camera of the
+        /// scene - never a RequireComponent ghost or the avatar/player MainCamera.
+        /// </summary>
+        private static void RepairRunner(GameObject root)
+        {
+            // Old Setup runs hit the removed RequireComponent chain: Unity had auto-added a
+            // CameraForceRenderByIndex + Camera (plus AudioListener) onto this UI runner root.
+            // That rogue camera renders the scene a second time - strip it before re-wiring.
+            RemoveGhostCameraChain(root);
+
+            var runner = root.GetComponent<CameraForce_ControlPanel>();
+            if (runner == null)
+            {
+                runner = Undo.AddComponent<CameraForce_ControlPanel>(root);
+            }
+            runner.ButtonsWiredExternally = true;
+
+            var hud = MetaModuleTestUI_Menus.FindObject(HUD_NAME);
+            var panel = hud != null ? hud.transform.Find(PANEL_NAME) : null;
+
+            if (panel != null)
+            {
+                Button enable = panel.Find(ROW1_NAME + "/" + BTN_ENABLE)?.GetComponent<Button>();
+                Button disable = panel.Find(ROW1_NAME + "/" + BTN_DISABLE)?.GetComponent<Button>();
+                Button index0 = panel.Find(ROW2_NAME + "/" + BTN_RENDERER_0)?.GetComponent<Button>();
+                Button index1 = panel.Find(ROW2_NAME + "/" + BTN_RENDERER_1)?.GetComponent<Button>();
+                Text status = panel.Find("StatusText")?.GetComponent<Text>();
+
+                MiniMap_ControlPanel_Setup.SetField(runner, "_onButton", enable);
+                MiniMap_ControlPanel_Setup.SetField(runner, "_offButton", disable);
+                MiniMap_ControlPanel_Setup.SetField(runner, "_applyIndex0Button", index0);
+                MiniMap_ControlPanel_Setup.SetField(runner, "_applyIndex1Button", index1);
+                MiniMap_ControlPanel_Setup.SetField(runner, "_statusText", status);
+
+                // Persistent listeners are the shipping path. Remove stale/duplicate entries for
+                // our own methods, then add exactly one per button.
+                WirePersistent(enable, nameof(runner.OnClicked), runner.OnClicked);
+                WirePersistent(disable, nameof(runner.OffClicked), runner.OffClicked);
+                WirePersistent(index0, nameof(runner.ApplyIndex0Clicked), runner.ApplyIndex0Clicked);
+                WirePersistent(index1, nameof(runner.ApplyIndex1Clicked), runner.ApplyIndex1Clicked);
+            }
+            else
+            {
+                Debug.LogWarning("[CameraForceControl] Card panel is missing. " +
+                                 "Run Tools/Meta/CameraForce/Setup to rebuild it.");
+            }
+
+            var force = FindBestForce(root.transform);
+            if (force == null)
+            {
+                Debug.LogWarning("[CameraForceControl] No non-player CameraForceRenderByIndex found. " +
+                                 "Run Tools/Meta/CameraForce/Setup to create the helper camera. " +
+                                 "The player MainCamera is never used.");
+            }
+            else if (force.GetComponent<CameraForceRenderPreview>() == null)
+            {
+                // Persistent corner preview for existing rigs; harmless in Edit mode because the
+                // component only enables the helper camera while force is applied in Play mode.
+                Undo.AddComponent<CameraForceRenderPreview>(force.gameObject);
+            }
+
+            MiniMap_ControlPanel_Setup.SetField(runner, "_cameraForce", force);
+            MiniMap_ControlPanel_Setup.SetField(runner, "_camera", force != null ? force.GetComponent<Camera>() : null);
+
+            foreach (var tool in Object.FindObjectsByType<CameraForceRender_SceneTool>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            {
+                if (tool == null) continue;
+
+                var ownForce = tool.GetComponent<CameraForceRenderByIndex>();
+                var target = IsUsableForce(ownForce, root.transform) ? ownForce : force;
+
+                MiniMap_ControlPanel_Setup.SetField(tool, "_forceRender", target);
+                MiniMap_ControlPanel_Setup.SetField(tool, "_camera", target != null ? target.GetComponent<Camera>() : null);
+            }
+        }
+
+        private static void WirePersistent(Button button, string methodName, UnityAction action)
+        {
+            if (button == null || action == null) return;
+
+            var evt = button.onClick;
+
+            // Remove entries for this method (including stale null-target duplicates).
+            for (int i = evt.GetPersistentEventCount() - 1; i >= 0; i--)
+            {
+                if (evt.GetPersistentMethodName(i) == methodName)
+                    UnityEventTools.RemovePersistentListener(evt, i);
+            }
+
+            UnityEventTools.AddVoidPersistentListener(evt, action);
+        }
+
+        /// <summary>
+        /// Removes the ghost CameraForceRenderByIndex / Camera / AudioListener chain that old
+        /// RequireComponent attributes auto-created on the control runner root. The real rig camera
+        /// lives under <c>Meta_CameraForce_Rig</c> and is never touched.
+        /// </summary>
+        private static void RemoveGhostCameraChain(GameObject root)
+        {
+            if (root == null) return;
+
+            var ghostForce = root.GetComponent<CameraForceRenderByIndex>();
+            if (ghostForce != null)
+            {
+                Undo.DestroyObjectImmediate(ghostForce);
+                Debug.Log("[CameraForceControl] Removed ghost CameraForceRenderByIndex from the control runner root.");
+            }
+
+            var ghostCamera = root.GetComponent<Camera>();
+            if (ghostCamera != null)
+            {
+                Undo.DestroyObjectImmediate(ghostCamera);
+                Debug.Log("[CameraForceControl] Removed rogue Camera from the control runner root.");
+            }
+
+            var ghostListener = root.GetComponent<AudioListener>();
+            if (ghostListener != null)
+            {
+                Undo.DestroyObjectImmediate(ghostListener);
+                Debug.Log("[CameraForceControl] Removed duplicate AudioListener from the control runner root.");
+            }
+        }
+
+        /// <summary>
+        /// A real force must be on a Camera, must not live under the UI runner, and must not drive
+        /// a camera tagged MainCamera. Rig cameras are preferred over any other non-player camera.
+        /// </summary>
+        private static bool IsUsableForce(CameraForceRenderByIndex force, Transform runner)
+        {
+            if (force == null) return false;
+            if (runner != null && force.transform.IsChildOf(runner)) return false;
+
+            var camera = force.GetComponent<Camera>();
+            if (camera == null) return false;
+            if (camera.CompareTag("MainCamera")) return false;
+
+            return true;
+        }
+
+        private static CameraForceRenderByIndex FindBestForce(Transform runner)
+        {
+            CameraForceRenderByIndex fallback = null;
+            var rig = MetaModuleTestUI_Menus.FindObject(CameraForceRender_TestRigCreator.RIG_ROOT_NAME);
+
+            foreach (var force in Object.FindObjectsByType<CameraForceRenderByIndex>(
+                         FindObjectsInactive.Include, FindObjectsSortMode.None))
+            {
+                if (!IsUsableForce(force, runner)) continue;
+
+                if (rig != null && force.transform.IsChildOf(rig.transform))
+                    return force;
+
+                if (fallback == null)
+                    fallback = force;
+            }
+
+            return fallback;
+        }
+
+        /// <summary>Wiring-only entry for the Tools menus (NO card creation).</summary>
+        internal static void Rewire()
+        {
+            var root = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);
+            if (root == null)
+            {
+                Debug.Log("[CameraForceControl] No control runner in scene - nothing to rewire.");
+                return;
+            }
+
+            RepairRunner(root);
+            RepositionCardTopRight();
+            Debug.Log("[CameraForceControl] Runner re-wired (real non-player CameraForceRenderByIndex, " +
+                      "card buttons, legacy SceneTools).");
+        }
+
+        internal static void RepositionCardTopRight()
+        {
+            var hud = MetaModuleTestUI_Menus.FindObject(HUD_NAME);
+            var panel = hud != null ? hud.transform.Find(PANEL_NAME) : null;
+            var rect = panel != null ? panel.GetComponent<RectTransform>() : null;
+            if (rect == null)
+            {
+                Debug.LogWarning("[CameraForceControl] Card transform not found - reposition skipped.");
+                return;
+            }
+            rect.anchorMin = rect.anchorMax = new Vector2(1f, 1f);
+            rect.pivot = new Vector2(1f, 1f);
+            rect.anchoredPosition = CARD_POS;
+        }
+
+        private static void CreatePanel(Transform canvas)
+        {
             var panelGO = new GameObject(PANEL_NAME);
             Undo.RegisterCreatedObjectUndo(panelGO, "Create CameraForce Control Panel");
-            panelGO.transform.SetParent(canvasGO.transform, false);
+            panelGO.transform.SetParent(canvas, false);
             var panelRect = panelGO.AddComponent<RectTransform>();
-            panelRect.anchorMin = panelRect.anchorMax = new Vector2(0f, 0f);
-            panelRect.pivot = new Vector2(0f, 0f);
+            // TOP-RIGHT corner - MiniMap keeps bottom-LEFT and DayNight sits bottom-RIGHT.
+            panelRect.anchorMin = panelRect.anchorMax = new Vector2(1f, 1f);
+            panelRect.pivot = new Vector2(1f, 1f);
             panelRect.anchoredPosition = CARD_POS;
             panelRect.sizeDelta = new Vector2(CARD_WIDTH, CARD_HEIGHT);
 
@@ -144,16 +374,16 @@ namespace Meta.EditorTools
 
             // 3) Primary row - turn the forced-renderer mode on or off.
             var row1 = CreateButtonRow(panelGO.transform, ROW1_NAME);
-            var enableBtn = CreateButton(row1.transform, BTN_ENABLE, true,
+            CreateButton(row1.transform, BTN_ENABLE, true,
                 "Turn forced-renderer mode ON: this camera always uses the renderer you choose below.");
-            var disableBtn = CreateButton(row1.transform, BTN_DISABLE, false,
-                "Stop forcing a renderer. The camera keeps whatever renderer it already had.");
+            CreateButton(row1.transform, BTN_DISABLE, false,
+                "Stop forcing a renderer. The camera returns to the renderer it had before.");
 
             // 4) Secondary row - which renderer, in words.
             var row2 = CreateButtonRow(panelGO.transform, ROW2_NAME);
-            var r0 = CreateButton(row2.transform, BTN_RENDERER_0, false,
+            CreateButton(row2.transform, BTN_RENDERER_0, false,
                 "Use URP renderer 0 - the project's default renderer.");
-            var r1 = CreateButton(row2.transform, BTN_RENDERER_1, false,
+            CreateButton(row2.transform, BTN_RENDERER_1, false,
                 "Use URP renderer 1. Only differs if the URP asset defines a second renderer.");
 
             // 5) Status - plain sentence, not "Enabled: True".
@@ -163,28 +393,6 @@ namespace Meta.EditorTools
             statusText.alignment = TextAnchor.UpperLeft;
             statusText.horizontalOverflow = HorizontalWrapMode.Wrap;
             SetPreferredHeight(statusText.gameObject, 30f);
-
-            var runner = root.GetComponent<CameraForce_ControlPanel>();
-
-            if (runner != null && enableBtn != null && disableBtn != null && r0 != null && r1 != null)
-            {
-                UnityEventTools.AddVoidPersistentListener(enableBtn.onClick, runner.OnClicked);
-                UnityEventTools.AddVoidPersistentListener(disableBtn.onClick, runner.OffClicked);
-                UnityEventTools.AddVoidPersistentListener(r0.onClick, runner.ApplyIndex0Clicked);
-                UnityEventTools.AddVoidPersistentListener(r1.onClick, runner.ApplyIndex1Clicked);
-
-                MiniMap_ControlPanel_Setup.SetField(runner, "_onButton", enableBtn);
-                MiniMap_ControlPanel_Setup.SetField(runner, "_offButton", disableBtn);
-                MiniMap_ControlPanel_Setup.SetField(runner, "_applyIndex0Button", r0);
-                MiniMap_ControlPanel_Setup.SetField(runner, "_applyIndex1Button", r1);
-                MiniMap_ControlPanel_Setup.SetField(runner, "_statusText", statusText);
-                MiniMap_ControlPanel_Setup.SetField(runner, "_cameraForce", Object.FindFirstObjectByType<CameraForceRenderByIndex>());
-                MiniMap_ControlPanel_Setup.SetField(runner, "_camera", Object.FindFirstObjectByType<Camera>());
-            }
-            else
-            {
-                Debug.LogWarning("[CameraForceControl] Wiring skipped (buttons or runner missing).");
-            }
 
             Undo.RegisterCreatedObjectUndo(panelGO, "Create CameraForce Control Panel Complete");
         }

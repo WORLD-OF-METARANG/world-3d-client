@@ -120,13 +120,26 @@ namespace Meta.Tools
                 var panel = canvas.transform.Find("Meta_MiniMap_ControlPanel");
                 if (panel == null) continue;
 
-                _onButton = panel.Find("ON")?.GetComponent<Button>();
-                _offButton = panel.Find("OFF")?.GetComponent<Button>();
-                _zoomInButton = panel.Find("Zoom In")?.GetComponent<Button>();
-                _zoomOutButton = panel.Find("Zoom Out")?.GetComponent<Button>();
-                _statusText = panel.Find("StatusText")?.GetComponent<Text>();
+                // Setup creates PrimaryRow/ON|OFF and SecondaryRow/Zoom In|Zoom Out. Older/legacy
+                // cards used flat children, so try both shapes instead of silently leaving the
+                // buttons un-wired.
+                _onButton = FindButton(panel, "PrimaryRow/ON", "ON");
+                _offButton = FindButton(panel, "PrimaryRow/OFF", "OFF");
+                _zoomInButton = FindButton(panel, "SecondaryRow/Zoom In", "Zoom In");
+                _zoomOutButton = FindButton(panel, "SecondaryRow/Zoom Out", "Zoom Out");
+                _statusText = panel.Find("StatusText")?.GetComponent<Text>()
+                              ?? panel.Find("PrimaryRow/StatusText")?.GetComponent<Text>();
                 return;
             }
+        }
+
+        private static Button FindButton(Transform panel, string nestedPath, string flatName)
+        {
+            var nested = panel.Find(nestedPath);
+            if (nested != null) return nested.GetComponent<Button>();
+
+            var flat = panel.Find(flatName);
+            return flat != null ? flat.GetComponent<Button>() : null;
         }
 
         private void ConnectButtons()
