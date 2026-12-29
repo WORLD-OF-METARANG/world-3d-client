@@ -518,6 +518,25 @@ namespace Network_A.GameServer.Diagnostics
             DedicatedPlayerSession session,
             string reason)
         {
+            if (IsLocalTestExternalHttpBlocked())
+            {
+                WriteAudit(
+                    "NODE_STATUS_SKIPPED",
+                    BuildSessionText(session) +
+                    " | reason=" + Safe(reason) +
+                    " | error=local_test_external_http_blocked" +
+                    " | endpoint=/game-server-control/status"
+                );
+
+                Debug.LogWarning(
+                    "[DedicatedReconnectGraceAuditLogger] External control-plane HTTP blocked by local test config" +
+                    " | endpoint=/game-server-control/status" +
+                    " | reason=local_test_external_http_blocked"
+                );
+
+                yield break;
+            }
+
             string controlBaseUrl = ResolveControlBaseUrl();
             if (string.IsNullOrWhiteSpace(controlBaseUrl))
             {
@@ -566,6 +585,15 @@ namespace Network_A.GameServer.Diagnostics
         }
 
         //* این تابع کنترل بیس یو آر ال را از کانفیگ ران تایم سرور برمی گرداند.
+        private bool IsLocalTestExternalHttpBlocked()
+        {
+            if (runtime == null) runtime = DedicatedServerRuntime.Instance;
+            if (runtime == null) return false;
+
+            DedicatedServerConfigData config = runtime.GetCurrentConfig();
+            return config != null && config.blockExternalControlPlaneRequestsForLocalTest;
+        }
+
         private string ResolveControlBaseUrl()
         {
             if (runtime == null) runtime = DedicatedServerRuntime.Instance;

@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace Network_A.Voice.Client.Capture.Vme2
 {
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+#if (UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN) && (UNITY_EDITOR || DEVELOPMENT_BUILD)
     internal sealed class VoiceAudioClockProbe : MonoBehaviour
     {
         private const string ProbeArgument = "--vme2-phase4-clock-test";

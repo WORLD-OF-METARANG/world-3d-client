@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace Network_A.Voice.Client.Capture.Vme2
 {
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+#if (UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN) && (UNITY_EDITOR || DEVELOPMENT_BUILD)
     internal sealed class WindowsWasapiCaptureProbe : MonoBehaviour
     {
         private const string ProbeArgument = "--vme2-wasapi-probe";

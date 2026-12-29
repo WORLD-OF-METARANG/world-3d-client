@@ -247,6 +247,14 @@ namespace Network_A.GameServer.Auth
         //* این تابع درخواست جیسون پست را با یونیتی وب ریکوئست ارسال می کند.
         private async Task<DedicatedVerifyHttpResult> SendJsonPostAsync(string url, string json, CancellationToken cancellationToken)
         {
+            DedicatedServerConfigData config = GetSafeConfig();
+            if (config != null && config.blockExternalControlPlaneRequestsForLocalTest)
+            {
+                string blockedUrl = RedactUrlForLog(url);
+                Debug.LogWarning("[DedicatedTicketVerifier] External control-plane HTTP blocked by local test config | url=" + blockedUrl);
+                return DedicatedVerifyHttpResult.Fail(0, "local_test_external_http_blocked", string.Empty);
+            }
+
             byte[] bodyRaw = Encoding.UTF8.GetBytes(json);
 
             using (UnityWebRequest request = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST))
@@ -344,6 +352,21 @@ namespace Network_A.GameServer.Auth
         private string SafeTrim(string value)
         {
             return string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        }
+
+        private string RedactUrlForLog(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+
+            try
+            {
+                Uri uri = new Uri(url);
+                return uri.Scheme + "://" + uri.Host + uri.AbsolutePath;
+            }
+            catch
+            {
+                return "<invalid-url>";
+            }
         }
 
         //* این تابع نتیجه ناموفق وریفای را می سازد.

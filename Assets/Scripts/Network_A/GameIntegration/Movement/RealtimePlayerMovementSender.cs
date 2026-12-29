@@ -39,6 +39,9 @@ namespace Network_A.GameIntegration.Movement
         public long Sequence => sequence;
         public bool IsInitialized => isInitialized;
 
+        public string AvatarId { get; private set; } = string.Empty;
+        public string AvatarRevision { get; private set; } = string.Empty;
+
         #region <Unity Lifecycle>
 
         //* مقدارهای اولیه را آماده می‌کند و اگر ترنسفورم تنظیم نشده باشد از ترنسفورم خود آبجکت استفاده می‌کند.
@@ -107,6 +110,12 @@ namespace Network_A.GameIntegration.Movement
         {
             if (!CanSendNow()) return false;
             return await SendSnapshotInternalAsync(cancellationToken);
+        }
+
+        public void SetAvatarId(string avatarId, string avatarRevision)
+        {
+            AvatarId = avatarId ?? string.Empty;
+            AvatarRevision = avatarRevision ?? string.Empty;
         }
 
         #endregion

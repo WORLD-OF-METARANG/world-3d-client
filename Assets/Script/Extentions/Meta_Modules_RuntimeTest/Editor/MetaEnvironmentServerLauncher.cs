@@ -1,3 +1,4 @@
+#if UNITY_EDITOR
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -753,3 +754,4 @@ namespace Meta.Modules.E2E
         }
     }
 }
+#endif

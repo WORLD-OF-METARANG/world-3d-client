@@ -32,8 +32,11 @@ namespace Meta.EditorTools
     public static class MiniMap_PlayDiagnose
     {
         private const string TriggerFileName = "MetaMiniMapDiagnose.trigger";
+        private const double TriggerPollIntervalSeconds = 0.5;
 
         private static Diagnosis _active;
+        private static string _cachedTriggerPath;
+        private static double _nextTriggerPollTime;
 
         static MiniMap_PlayDiagnose()
         {
@@ -60,7 +63,12 @@ namespace Meta.EditorTools
             }
 
             // Trigger-file support: one automatic run after the next editor refresh.
-            string path = TriggerPath();
+            // Poll at a bounded interval instead of hitting the filesystem on every editor tick.
+            double now = EditorApplication.timeSinceStartup;
+            if (now < _nextTriggerPollTime) return;
+            _nextTriggerPollTime = now + TriggerPollIntervalSeconds;
+
+            string path = _cachedTriggerPath ?? (_cachedTriggerPath = TriggerPath());
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             try { File.Delete(path); } catch { /* consumed on best effort */ }
 

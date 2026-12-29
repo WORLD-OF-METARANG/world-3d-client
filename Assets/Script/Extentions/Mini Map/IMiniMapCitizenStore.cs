@@ -47,6 +47,17 @@ namespace Meta
     }
 
     /// <summary>
+    /// Optional asynchronous save contract. HTTP stores use this to report the actual PUT result
+    /// instead of making <see cref="IMiniMapCitizenStore.Save"/> look successful when the request
+    /// has only been queued.
+    /// </summary>
+    public interface IMiniMapCitizenSaveAsync
+    {
+        void SaveAsync(string environmentId, string citizenId, MiniMapCitizenSettings settings,
+                       Action<bool, long, string> onDone);
+    }
+
+    /// <summary>
     /// Path and key shapes for the citizen settings. Shared by every store so the offline fallback
     /// and the Node.js service agree on where a citizen's data lives.
     /// </summary>

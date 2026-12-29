@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +13,8 @@ namespace Network_A.Lobby.Buildings
         private readonly string endpointUrl;
         private readonly int requestTimeoutMs;
         private readonly int maximumPages;
+        public int LastStatusCode { get; private set; }
+        private static readonly HashSet<string> loggedFailureKeys = new HashSet<string>(StringComparer.Ordinal);
 
         //* این تابع کلاینت دریافت ساختمان‌ها را با نشانی، مهلت درخواست و سقف صفحه‌های مجاز آماده می‌کند.
         public CompletedBuildingsApiClient(string endpointUrl, int requestTimeoutMs, int maximumPages)
@@ -25,8 +27,13 @@ namespace Network_A.Lobby.Buildings
         //* این تابع همه صفحه‌های ساختمان‌های تکمیل‌شده را به ترتیب دریافت و بر اساس شناسه اصلی از تکرار جلوگیری می‌کند.
         public async Task<CompletedBuildingsLoadResult> GetAllAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            if (string.IsNullOrWhiteSpace(endpointUrl)) return CompletedBuildingsLoadResult.Failure("نشانی دریافت ساختمان‌ها تنظیم نشده است.", "Completed buildings endpoint is empty.", 0, false, 0);
+            if (string.IsNullOrWhiteSpace(endpointUrl))
+            {
+                NetworkFileLogger.Error("COMPLETED_BUILDINGS_FAILURE", "reason=endpoint_url_empty | page=1 | url= | status=0 | details=Completed buildings endpoint is empty.");
+                return CompletedBuildingsLoadResult.Failure("نشانی دریافت ساختمان‌ها تنظیم نشده است.", "Completed buildings endpoint is empty.", 0, false, 0);
+            }
 
+            LastStatusCode = 0;
             var buildings = new List<CompletedBuildingDto>();
             var featureIds = new HashSet<int>();
             int page = 1;
@@ -38,6 +45,7 @@ namespace Network_A.Lobby.Buildings
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 CompletedBuildingsPageResult pageResult = await GetPageAsync(page, cancellationToken);
+                LastStatusCode = pageResult.StatusCode;
 
                 if (!pageResult.IsSuccess)
                 {
@@ -50,7 +58,12 @@ namespace Network_A.Lobby.Buildings
 
                 if (response.meta.last_page > 0) lastPage = response.meta.last_page;
                 if (response.meta.total > 0) totalExpectedItems = response.meta.total;
-                if (lastPage > maximumPages) return CompletedBuildingsLoadResult.Failure("تعداد صفحه‌های پاسخ بیشتر از حد مجاز است.", "lastPage=" + lastPage + " | maximumPages=" + maximumPages, pageResult.StatusCode, false, loadedPages);
+                if (lastPage > maximumPages)
+                {
+                    string details = "lastPage=" + lastPage + " | maximumPages=" + maximumPages;
+                    NetworkFileLogger.Error("COMPLETED_BUILDINGS_FAILURE", "reason=last_page_exceeds_maximum | page=" + page + " | url=" + endpointUrl + " | status=" + pageResult.StatusCode + " | loadedPages=" + loadedPages + " | details=" + details);
+                    return CompletedBuildingsLoadResult.Failure("تعداد صفحه‌های پاسخ بیشتر از حد مجاز است.", details, pageResult.StatusCode, false, loadedPages);
+                }
 
                 for (int i = 0; i < response.data.Length; i++)
                 {
@@ -64,9 +77,23 @@ namespace Network_A.Lobby.Buildings
                 page++;
             }
 
-            if (page <= lastPage) return CompletedBuildingsLoadResult.Failure("دریافت همه صفحه‌های ساختمان کامل نشد.", "nextPage=" + page + " | lastPage=" + lastPage + " | maximumPages=" + maximumPages, 0, false, loadedPages);
+            if (page <= lastPage)
+            {
+                LastStatusCode = 0;
+                string details = "nextPage=" + page + " | lastPage=" + lastPage + " | maximumPages=" + maximumPages;
+                NetworkFileLogger.Error("COMPLETED_BUILDINGS_FAILURE", "reason=incomplete_pages | page=" + page + " | url=" + endpointUrl + " | status=0 | loadedPages=" + loadedPages + " | details=" + details);
+                return CompletedBuildingsLoadResult.Failure("دریافت همه صفحه‌های ساختمان کامل نشد.", details, 0, false, loadedPages);
+            }
 
-            NetworkFileLogger.Info("COMPLETED_BUILDINGS_SUCCESS", "loadedPages=" + loadedPages + " | uniqueItems=" + buildings.Count + " | expectedItems=" + totalExpectedItems);
+            if (buildings.Count == 0)
+            {
+                NetworkFileLogger.Warning("COMPLETED_BUILDINGS_EMPTY", "reason=empty_completed_buildings_response | url=" + endpointUrl + " | status=" + LastStatusCode + " | items=0 | loadedPages=" + loadedPages + " | expectedItems=" + totalExpectedItems);
+            }
+            else
+            {
+                NetworkFileLogger.Info("COMPLETED_BUILDINGS_SUCCESS", "url=" + endpointUrl + " | status=" + LastStatusCode + " | items=" + buildings.Count + " | loadedPages=" + loadedPages + " | expectedItems=" + totalExpectedItems);
+            }
+
             return CompletedBuildingsLoadResult.Success(buildings, loadedPages, totalExpectedItems);
         }
 
@@ -95,12 +122,12 @@ namespace Network_A.Lobby.Buildings
                     bool externalCancellation = cancellationToken.IsCancellationRequested;
                     string message = externalCancellation ? "دریافت ساختمان‌ها لغو شد." : "زمان دریافت ساختمان‌ها به پایان رسید.";
                     string details = externalCancellation ? "Request canceled by caller." : "Request timeout after " + requestTimeoutMs + "ms.";
-                    return CompletedBuildingsPageResult.Failure(message, details, 0, !externalCancellation);
+                    return FailPage(page, pageUrl, externalCancellation ? "request_cancelled" : "request_timeout", message, details, 0, !externalCancellation);
                 }
                 catch (Exception ex)
                 {
                     request.Abort();
-                    return CompletedBuildingsPageResult.Failure("دریافت ساختمان‌ها با خطا روبه‌رو شد.", ex.ToString(), 0, true);
+                    return FailPage(page, pageUrl, "request_exception", "دریافت ساختمان‌ها با خطا روبه‌رو شد.", ex.ToString(), 0, true);
                 }
 
                 string body = request.downloadHandler != null ? request.downloadHandler.text ?? string.Empty : string.Empty;
@@ -110,23 +137,49 @@ namespace Network_A.Lobby.Buildings
                 {
                     bool networkError = request.responseCode <= 0 || request.result == UnityWebRequest.Result.ConnectionError || request.result == UnityWebRequest.Result.DataProcessingError;
                     string details = "page=" + page + " | status=" + request.responseCode + " | result=" + request.result + " | error=" + (request.error ?? string.Empty) + " | body=" + body;
-                    return CompletedBuildingsPageResult.Failure("فهرست ساختمان‌ها دریافت نشد.", details, statusCode, networkError);
+                    return FailPage(page, pageUrl, "http_request_failed", "فهرست ساختمان‌ها دریافت نشد.", details, statusCode, networkError, body);
                 }
 
-                if (string.IsNullOrWhiteSpace(body)) return CompletedBuildingsPageResult.Failure("پاسخ ساختمان‌ها خالی است.", "page=" + page + " | status=" + request.responseCode, statusCode, false);
+                if (string.IsNullOrWhiteSpace(body)) return FailPage(page, pageUrl, "empty_response_body", "پاسخ ساختمان‌ها خالی است.", "page=" + page + " | status=" + request.responseCode, statusCode, false, body);
 
                 try
                 {
                     CompletedBuildingsResponseDto response = JsonUtility.FromJson<CompletedBuildingsResponseDto>(body);
-                    if (response == null) return CompletedBuildingsPageResult.Failure("پاسخ ساختمان‌ها قابل خواندن نیست.", "page=" + page + " | status=" + request.responseCode + " | body=" + body, statusCode, false);
+                    if (response == null) return FailPage(page, pageUrl, "null_response_object", "پاسخ ساختمان‌ها قابل خواندن نیست.", "page=" + page + " | status=" + request.responseCode + " | body=" + body, statusCode, false, body);
                     response.Normalize();
                     return CompletedBuildingsPageResult.Success(response, statusCode);
                 }
                 catch (Exception ex)
                 {
-                    return CompletedBuildingsPageResult.Failure("پاسخ ساختمان‌ها قابل خواندن نیست.", "page=" + page + " | status=" + request.responseCode + " | exception=" + ex + " | body=" + body, statusCode, false);
+                    return FailPage(page, pageUrl, "response_parse_failed", "پاسخ ساختمان‌ها قابل خواندن نیست.", "page=" + page + " | status=" + request.responseCode + " | exception=" + ex + " | body=" + body, statusCode, false, body);
                 }
             }
+        }
+
+        //* این تابع شکست یک صفحه را با نشانی کامل، کد وضعیت، متن خطا و پاسخ خام در لاگ ثبت می‌کند.
+        private CompletedBuildingsPageResult FailPage(int page, string pageUrl, string reason, string errorMessage, string technicalDetails, int statusCode, bool isNetworkError, string body = null)
+        {
+            string safeBody = body ?? string.Empty;
+            if (safeBody.Length > 2000) safeBody = safeBody.Substring(0, 2000) + "...<truncated>";
+
+            string failureKey = reason + "|" + statusCode + "|" + pageUrl;
+            if (!loggedFailureKeys.Add(failureKey))
+                return CompletedBuildingsPageResult.Failure(errorMessage, technicalDetails, statusCode, isNetworkError);
+
+            NetworkFileLogger.Error(
+                "COMPLETED_BUILDINGS_FAILURE",
+                "reason=" + reason
+                + " | page=" + page
+                + " | url=" + pageUrl
+                + " | status=" + statusCode
+                + " | items=0"
+                + " | networkError=" + isNetworkError
+                + " | error=" + (errorMessage ?? string.Empty)
+                + " | details=" + (technicalDetails ?? string.Empty)
+                + (string.IsNullOrEmpty(safeBody) ? string.Empty : " | body=" + safeBody)
+            );
+
+            return CompletedBuildingsPageResult.Failure(errorMessage, technicalDetails, statusCode, isNetworkError);
         }
 
         //* این تابع نشانی صفحه موردنظر را بدون تغییر نشانی اصلی آماده می‌کند.

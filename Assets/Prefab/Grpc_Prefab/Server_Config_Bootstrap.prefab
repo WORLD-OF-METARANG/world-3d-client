@@ -44,5 +44,5 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: e232949826b28f849a678999bc8f8c85, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::Network_A.Auth.ServerConfigBootstrap
-  serverEnvironment: 1
-  editorUseNativeGrpc: 0
+  serverEnvironment: 0
+  editorUseNativeGrpc: 1

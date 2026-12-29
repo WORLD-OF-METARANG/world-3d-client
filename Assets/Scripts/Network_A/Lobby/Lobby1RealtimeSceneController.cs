@@ -1,8 +1,9 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Network_A.Auth;
 using Network_A.Bootstrap;
 using Network_A.Core;
 using Network_A.Lobby.Buildings;
@@ -15,6 +16,17 @@ namespace Network_A.Lobby
     public sealed class Lobby1RealtimeSceneController : MonoBehaviour
     {
         private const string LobbySceneErrorMessageId = "LOBBY_1_REALTIME_SCENE_ERROR";
+
+        // Scene-entry gate: Lobby -> gameplay scene loading is allowed only after the user
+        // presses an existing environment/building button. Auto room join, auto dedicated
+        // connect, OnEnable and Start flows never set this flag.
+        public static bool UserEnvironmentEntryRequested { get; private set; }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetSceneEntryGateStatics()
+        {
+            UserEnvironmentEntryRequested = false;
+        }
 
         [Header("Lobby Start")]
         [SerializeField] private bool enterLobbyAutomatically = true;
@@ -29,6 +41,7 @@ namespace Network_A.Lobby
         private bool buildingEntryRunning;
         private bool hasRenderedRoomList;
         private string lastRenderedRoomListSignature = string.Empty;
+        private string lastLoggedGateReason = string.Empty;
 
         public CompletedBuildingDto SelectedBuilding { get; private set; }
         public event Action<CompletedBuildingDto> OnBuildingSelected;
@@ -36,6 +49,8 @@ namespace Network_A.Lobby
         //* این تابع منبع لغو مخصوص عمر همین صحنه را آماده و کامل‌بودن مراجع رابط فهرست روم را بررسی می‌کند.
         private void Awake()
         {
+            // Fresh Lobby entry always starts locked until the user clicks an environment button.
+            UserEnvironmentEntryRequested = false;
             lifecycleCts = new CancellationTokenSource();
             ValidateRoomListUiReferences();
         }
@@ -45,11 +60,15 @@ namespace Network_A.Lobby
         {
             RealtimeRoomGameServerManager.OnBuildingsUpdated += HandleBuildingsUpdated;
             RealtimeRoomGameServerManager.OnStateChanged += HandleRealtimeStateChanged;
+            StartupNetworkSceneRouter.OnNetworkStateChanged += HandleNetworkStateChanged;
         }
 
         //* این تابع ابتدا جریان ورود لابی را کامل می‌کند و سپس فقط در صورت نیاز فهرست نهایی را نمایش می‌دهد تا داده کش‌شده پیش از دریافت تازه چشمک نزند.
         private async void Start()
         {
+            EnsureLocalPlayerOnLobbyEnterOnce();
+            Task directBuildingsLoad = LoadBuildingsDirectlyIfNeededAsync();
+
             if (!enterLobbyAutomatically)
             {
                 RenderCachedRoomListIfAvailable();
@@ -60,7 +79,21 @@ namespace Network_A.Lobby
 
             // در حالت معمول رویداد OnBuildingsUpdated فهرست را نمایش می‌دهد.
             // این مسیر فقط برای حالتی است که ورود موفق بوده ولی رویداد تازه‌ای منتشر نشده است.
+            if (!entered && !hasRenderedRoomList)
+            {
+                NetworkFileLogger.Warning(
+                    "LOBBY_1_REALTIME",
+                    "Lobby entry did not complete yet; waiting for auth/realtime/buildings events"
+                    + " | reason=lobby_entry_returned_false"
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | " + BuildRoomSelectionGateDetails()
+                );
+            }
+
             if (entered && !hasRenderedRoomList) RenderCachedRoomListIfAvailable();
+            else if (!hasRenderedRoomList) RefreshRoomListInteractability("lobby_entry_pending");
+
+            if (!hasRenderedRoomList && directBuildingsLoad != null) await directBuildingsLoad;
         }
 
         //* این تابع رویدادهای مدیر سراسری را هنگام غیرفعال‌شدن رابط همین صحنه آزاد می‌کند.
@@ -68,6 +101,7 @@ namespace Network_A.Lobby
         {
             RealtimeRoomGameServerManager.OnBuildingsUpdated -= HandleBuildingsUpdated;
             RealtimeRoomGameServerManager.OnStateChanged -= HandleRealtimeStateChanged;
+            StartupNetworkSceneRouter.OnNetworkStateChanged -= HandleNetworkStateChanged;
         }
 
         //* این تابع هنگام خروج از صحنه فقط عملیات و آیتم‌های متعلق به رابط همین صحنه را آزاد می‌کند و مدیر سراسری را از بین نمی‌برد.
@@ -83,6 +117,7 @@ namespace Network_A.Lobby
             roomListItems.Clear();
             hasRenderedRoomList = false;
             lastRenderedRoomListSignature = string.Empty;
+            lastLoggedGateReason = string.Empty;
             buildingEntryRunning = false;
             SelectedBuilding = null;
             OnBuildingSelected = null;
@@ -139,6 +174,19 @@ namespace Network_A.Lobby
             await EnterLobbyAsync();
         }
 
+        //* این تابع در ورود به صحنه لابی، فقط یک بار اسپاون پلیر لوکال را در صورت نیاز فعال می‌کند.
+        private void EnsureLocalPlayerOnLobbyEnterOnce()
+        {
+            G7ThreeDModeController threeDModeController = FindObjectOfType<G7ThreeDModeController>(true);
+            if (threeDModeController == null)
+            {
+                Debug.LogWarning("G7-3D lobby enter spawn skipped | G7ThreeDModeController not found in Lobby scene");
+                return;
+            }
+
+            threeDModeController.EnsureLobbyLocalPlayerOnEnterOnce();
+        }
+
         //* این تابع کامل‌بودن مراجع دستی Scroll و Prefab را بدون جست‌وجوی خودکار در صحنه بررسی می‌کند.
         private bool ValidateRoomListUiReferences()
         {
@@ -147,13 +195,13 @@ namespace Network_A.Lobby
             if (roomListContent == null)
             {
                 valid = false;
-                NetworkFileLogger.Error("LOBBY_1_ROOM_LIST_UI", "مرجع Content اسکرول روم‌ها در بازرس تنظیم نشده است.");
+                NetworkFileLogger.Error("LOBBY_1_ROOM_LIST_UI", "مرجع Content اسکرول روم‌ها در بازرس تنظیم نشده است. | reason=room_list_content_missing | url=" + ServerConfig.CompletedBuildingsUrl);
             }
 
             if (roomListItemPrefab == null)
             {
                 valid = false;
-                NetworkFileLogger.Error("LOBBY_1_ROOM_LIST_UI", "مرجع Prefab آیتم روم در بازرس تنظیم نشده است.");
+                NetworkFileLogger.Error("LOBBY_1_ROOM_LIST_UI", "مرجع Prefab آیتم روم در بازرس تنظیم نشده است. | reason=room_list_item_prefab_missing | roomListContent=" + (roomListContent != null ? roomListContent.name : "<null>") + " | url=" + ServerConfig.CompletedBuildingsUrl);
             }
 
             return valid;
@@ -163,14 +211,18 @@ namespace Network_A.Lobby
         private void RenderRoomListButtons(IReadOnlyList<CompletedBuildingDto> buildings)
         {
             if (!ValidateRoomListUiReferences()) return;
+            EnsureRoomListUiVisible();
 
             if (buildings == null || buildings.Count == 0)
             {
-                if (hasRenderedRoomList) ClearRoomListButtons();
-
-                hasRenderedRoomList = false;
-                lastRenderedRoomListSignature = string.Empty;
-                NetworkFileLogger.Warning("LOBBY_1_ROOM_LIST_UI", "فهرست ساختمان‌ها برای نمایش خالی است.");
+                NetworkFileLogger.Warning(
+                    "LOBBY_1_ROOM_LIST_UI",
+                    "No completed buildings data for environment buttons"
+                    + " | reason=" + (buildings == null ? "null_completed_buildings_response" : "empty_completed_buildings_response")
+                    + " | keptItems=" + roomListItems.Count
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | " + BuildRoomSelectionGateDetails()
+                );
                 return;
             }
 
@@ -180,7 +232,7 @@ namespace Network_A.Lobby
                 string.Equals(lastRenderedRoomListSignature, nextSignature, StringComparison.Ordinal))
             {
                 RefreshExistingRoomListState();
-                NetworkFileLogger.Info("LOBBY_1_ROOM_LIST_UI", "Room list rebuild skipped because data is unchanged | items=" + roomListItems.Count);
+                NetworkFileLogger.Info("LOBBY_1_ROOM_LIST_UI", "Room list rebuild skipped because data is unchanged | items=" + roomListItems.Count + " | responseItems=" + buildings.Count + " | url=" + ServerConfig.CompletedBuildingsUrl);
                 return;
             }
 
@@ -188,7 +240,7 @@ namespace Network_A.Lobby
 
             int selectedFeatureId = SelectedBuilding != null ? SelectedBuilding.feature_id : 0;
             bool selectedBuildingStillExists = selectedFeatureId <= 0;
-            bool interactable = CanSelectRoomItems();
+            bool interactable = CanSelectRoomItems(out string gateReason);
 
             for (int i = 0; i < buildings.Count; i++)
             {
@@ -214,14 +266,160 @@ namespace Network_A.Lobby
             hasRenderedRoomList = roomListItems.Count > 0;
             lastRenderedRoomListSignature = hasRenderedRoomList ? nextSignature : string.Empty;
 
-            NetworkFileLogger.Info("LOBBY_1_ROOM_LIST_UI", "Room list rendered | items=" + roomListItems.Count + " | selectedFeatureId=" + (SelectedBuilding != null ? SelectedBuilding.feature_id : 0));
+            if (roomListItems.Count == 0)
+            {
+                NetworkFileLogger.Warning(
+                    "LOBBY_1_ROOM_LIST_UI",
+                    "Completed buildings response had no valid environment items"
+                    + " | reason=no_valid_buildings_in_response"
+                    + " | responseItems=" + buildings.Count
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | " + BuildRoomSelectionGateDetails()
+                );
+            }
+            else
+            {
+                LogRoomSelectionGateIfChanged(interactable, gateReason, "room_list_rendered");
+            }
+
+            NetworkFileLogger.Info("LOBBY_1_ROOM_LIST_UI", "Room list rendered | items=" + roomListItems.Count + " | responseItems=" + buildings.Count + " | selectedFeatureId=" + (SelectedBuilding != null ? SelectedBuilding.feature_id : 0) + " | interactable=" + interactable + " | gateReason=" + gateReason + " | url=" + ServerConfig.CompletedBuildingsUrl);
         }
 
         //* این تابع فهرست کش‌شده مدیر را فقط وقتی هنوز هیچ فهرستی نمایش داده نشده است روی رابط قرار می‌دهد.
+        // Ensures the room-list content, its parents, canvas and rect are active and visible in WebGL.
+        private void EnsureRoomListUiVisible()
+        {
+            if (roomListContent == null) return;
+
+            Transform current = roomListContent;
+            while (current != null)
+            {
+                if (!current.gameObject.activeSelf)
+                {
+                    current.gameObject.SetActive(true);
+                    NetworkFileLogger.Warning(
+                        "LOBBY_1_ROOM_LIST_UI",
+                        "Room list parent was inactive and has been activated"
+                        + " | object=" + current.name
+                        + " | url=" + ServerConfig.CompletedBuildingsUrl);
+                }
+
+                current = current.parent;
+            }
+
+            Canvas canvas = roomListContent.GetComponentInParent<Canvas>(true);
+            if (canvas != null && !canvas.enabled)
+            {
+                canvas.enabled = true;
+                NetworkFileLogger.Warning("LOBBY_1_ROOM_LIST_UI", "Room list canvas was disabled and has been enabled | canvas=" + canvas.name);
+            }
+
+            CanvasGroup canvasGroup = roomListContent.GetComponentInParent<CanvasGroup>(true);
+            if (canvasGroup != null)
+            {
+                if (canvasGroup.alpha <= 0.001f)
+                {
+                    canvasGroup.alpha = 1f;
+                    NetworkFileLogger.Warning("LOBBY_1_ROOM_LIST_UI", "Room list CanvasGroup alpha was zero and has been restored | object=" + canvasGroup.name);
+                }
+
+                if (!canvasGroup.interactable) canvasGroup.interactable = true;
+                if (!canvasGroup.blocksRaycasts) canvasGroup.blocksRaycasts = true;
+            }
+
+            RectTransform rectTransform = roomListContent as RectTransform;
+            if (rectTransform != null &&
+                (Mathf.Approximately(rectTransform.localScale.x, 0f) ||
+                 Mathf.Approximately(rectTransform.localScale.y, 0f) ||
+                 Mathf.Approximately(rectTransform.localScale.z, 0f)))
+            {
+                rectTransform.localScale = Vector3.one;
+                NetworkFileLogger.Warning("LOBBY_1_ROOM_LIST_UI", "Room list RectTransform scale was zero and has been restored | object=" + rectTransform.name);
+            }
+        }
+
+        // Loads the same server list directly when the realtime buildings step did not run in this build.
+        private async Task LoadBuildingsDirectlyIfNeededAsync()
+        {
+            RealtimeRoomGameServerManager manager = RealtimeRoomGameServerManager.Instance;
+            if (manager != null && manager.CompletedBuildings != null && manager.CompletedBuildings.Count > 0)
+            {
+                RenderRoomListButtons(manager.CompletedBuildings);
+                return;
+            }
+
+            try
+            {
+                CancellationToken token = lifecycleCts != null ? lifecycleCts.Token : CancellationToken.None;
+                var apiClient = new CompletedBuildingsApiClient(ServerConfig.CompletedBuildingsUrl, 15000, 20);
+                CompletedBuildingsLoadResult result = await apiClient.GetAllAsync(token);
+                int statusCode = apiClient.LastStatusCode;
+                int itemCount = result != null && result.Buildings != null ? result.Buildings.Count : 0;
+
+                if (result == null || !result.IsSuccess || itemCount == 0)
+                {
+                    NetworkFileLogger.Warning(
+                        "LOBBY_1_ROOM_LIST_UI",
+                        "Direct environment list load failed"
+                        + " | url=" + ServerConfig.CompletedBuildingsUrl
+                        + " | status=" + statusCode
+                        + " | items=" + itemCount
+                        + " | reason=" + (result == null ? "null_result" : (!result.IsSuccess ? "request_failed" : "empty_result")));
+                    return;
+                }
+
+                NetworkFileLogger.Info(
+                    "LOBBY_1_ROOM_LIST_UI",
+                    "Direct environment list load succeeded"
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | status=" + statusCode
+                    + " | items=" + itemCount);
+
+                RenderRoomListButtons(result.Buildings);
+            }
+            catch (OperationCanceledException)
+            {
+                NetworkFileLogger.Warning(
+                    "LOBBY_1_ROOM_LIST_UI",
+                    "Direct environment list load failed"
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | status=0"
+                    + " | items=0"
+                    + " | reason=canceled");
+            }
+            catch (Exception ex)
+            {
+                NetworkFileLogger.Warning(
+                    "LOBBY_1_ROOM_LIST_UI",
+                    "Direct environment list load failed"
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | status=0"
+                    + " | items=0"
+                    + " | reason=exception"
+                    + " | error=" + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
         private void RenderCachedRoomListIfAvailable()
         {
             RealtimeRoomGameServerManager manager = RealtimeRoomGameServerManager.Instance;
-            if (manager == null || manager.CompletedBuildings == null || manager.CompletedBuildings.Count == 0) return;
+            if (manager == null)
+            {
+                NetworkFileLogger.Warning("LOBBY_1_ROOM_LIST_UI", "No cached buildings available; manager missing | reason=manager_missing | url=" + ServerConfig.CompletedBuildingsUrl);
+                return;
+            }
+
+            if (manager.CompletedBuildings == null || manager.CompletedBuildings.Count == 0)
+            {
+                NetworkFileLogger.Warning(
+                    "LOBBY_1_ROOM_LIST_UI",
+                    "No cached buildings available for environment buttons"
+                    + " | reason=" + (manager.CompletedBuildings == null ? "completed_buildings_cache_missing" : "completed_buildings_cache_empty")
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | " + BuildRoomSelectionGateDetails()
+                );
+                return;
+            }
 
             RenderRoomListButtons(manager.CompletedBuildings);
         }
@@ -231,7 +429,7 @@ namespace Network_A.Lobby
         {
             int selectedFeatureId = SelectedBuilding != null ? SelectedBuilding.feature_id : 0;
             bool selectedBuildingStillExists = selectedFeatureId <= 0;
-            bool interactable = CanSelectRoomItems();
+            bool interactable = CanSelectRoomItems(out string gateReason);
 
             for (int i = 0; i < roomListItems.Count; i++)
             {
@@ -245,6 +443,7 @@ namespace Network_A.Lobby
             }
 
             if (!selectedBuildingStillExists) SelectedBuilding = null;
+            if (roomListItems.Count > 0) LogRoomSelectionGateIfChanged(interactable, gateReason, "room_list_refreshed");
         }
 
         //* این تابع از داده‌های مؤثر فهرست یک امضای پایدار می‌سازد تا رندر تکراری همان داده تشخیص داده شود.
@@ -314,12 +513,22 @@ namespace Network_A.Lobby
         private async Task EnterSelectedBuildingAsync(CompletedBuildingDto building)
         {
             if (building == null || !building.HasValidFeatureId()) return;
-            if (!CanSelectRoomItems())
+            if (!CanSelectRoomItems(out string gateReason))
             {
-                NetworkFileLogger.Warning("LOBBY_1_ROOM_SELECTED", "انتخاب ساختمان نادیده گرفته شد چون لابی آماده نیست یا ورود قبلی هنوز ادامه دارد.");
+                NetworkFileLogger.Warning(
+                    "LOBBY_1_ROOM_SELECTED",
+                    "انتخاب ساختمان نادیده گرفته شد چون لابی آماده نیست یا ورود قبلی هنوز ادامه دارد."
+                    + " | reason=" + gateReason
+                    + " | featureId=" + building.feature_id
+                    + " | url=" + ServerConfig.CompletedBuildingsUrl
+                    + " | " + BuildRoomSelectionGateDetails()
+                );
                 return;
             }
 
+            // Existing environment/building button click: the only place that unlocks the
+            // Lobby -> gameplay scene transition.
+            UserEnvironmentEntryRequested = true;
             buildingEntryRunning = true;
             building.Normalize();
             SelectedBuilding = building;
@@ -358,7 +567,7 @@ namespace Network_A.Lobby
             finally
             {
                 buildingEntryRunning = false;
-                SetRoomListInteractable(CanSelectRoomItems());
+                RefreshRoomListInteractability("building_entry_finished");
             }
         }
 
@@ -387,7 +596,21 @@ namespace Network_A.Lobby
         //* این تابع هنگام تغییر وضعیت Realtime فقط امکان کلیک آیتم‌های موجود را تغییر می‌دهد و فهرست را بی‌دلیل پاک نمی‌کند.
         private void HandleRealtimeStateChanged(RealtimeRoomGameServerManager.FlowState state)
         {
-            SetRoomListInteractable(CanSelectRoomItems());
+            RefreshRoomListInteractability("realtime_state_changed:" + state);
+        }
+
+        //* این تابع هنگام تغییر وضعیت شبکه، امکان کلیک آیتم‌های موجود را دوباره با گیت واقعی هماهنگ می‌کند.
+        private void HandleNetworkStateChanged(StartupNetworkSceneRouter.NetworkState state)
+        {
+            RefreshRoomListInteractability("network_state_changed:" + state);
+        }
+
+        //* این تابع وضعیت فعلی گیت را روی آیتم‌های موجود اعمال و تغییر آن را در لاگ ثبت می‌کند.
+        private void RefreshRoomListInteractability(string trigger)
+        {
+            bool interactable = CanSelectRoomItems(out string gateReason);
+            SetRoomListInteractable(interactable);
+            LogRoomSelectionGateIfChanged(interactable, gateReason, trigger);
         }
 
         //* این تابع بررسی می‌کند شبکه، احراز هویت Realtime و داده‌های لابی برای انتخاب یک ساختمان آماده باشند.
@@ -396,21 +619,119 @@ namespace Network_A.Lobby
         //* این تابع فقط پس از آماده شدن لابی عمومی سه بعدی اجازه انتخاب ساختمان را می دهد.
         private bool CanSelectRoomItems()
         {
+            return CanSelectRoomItems(out _);
+        }
+
+        //* این تابع جدا از نتیجه انتخاب، دلیل دقیق آماده‌بودن یا مسدودبودن گیت انتخاب ساختمان را برمی‌گرداند.
+        private bool CanSelectRoomItems(out string reason)
+        {
             RealtimeRoomGameServerManager manager = RealtimeRoomGameServerManager.Instance;
 
-            if (buildingEntryRunning || manager == null || !manager.IsRealtimeReady) return false;
-            if (manager.IsSwitchingFromPublicLobbyToBuildingRoom) return false;
-            if (StartupNetworkSceneRouter.Instance == null || !StartupNetworkSceneRouter.IsOnline) return false;
+            if (buildingEntryRunning)
+            {
+                reason = "building_entry_running";
+                return false;
+            }
+
+            if (manager == null)
+            {
+                reason = "manager_missing";
+                return false;
+            }
+
+            if (!manager.IsRealtimeReady)
+            {
+                reason = "realtime_not_ready";
+                return false;
+            }
+
+            if (manager.IsSwitchingFromPublicLobbyToBuildingRoom)
+            {
+                reason = "switching_from_public_lobby";
+                return false;
+            }
+
+            if (StartupNetworkSceneRouter.Instance == null)
+            {
+                reason = "network_router_missing";
+                return false;
+            }
+
+            if (!StartupNetworkSceneRouter.IsOnline)
+            {
+                reason = "network_router_offline";
+                return false;
+            }
 
             bool publicLobbyReady =
                 manager.IsInsidePublicLobbyRoom &&
                 RealtimeRoomGameServerManager.CurrentState == RealtimeRoomGameServerManager.FlowState.RoomJoined;
 
+            if (publicLobbyReady)
+            {
+                reason = "ready_public_lobby";
+                return true;
+            }
+
             bool legacyLobbyReady =
                 !manager.IsJoinedRoom &&
                 RealtimeRoomGameServerManager.CurrentState == RealtimeRoomGameServerManager.FlowState.LobbyReady;
 
-            return publicLobbyReady || legacyLobbyReady;
+            if (legacyLobbyReady)
+            {
+                reason = "ready_legacy_lobby";
+                return true;
+            }
+
+            if (manager.IsJoinedRoom && !manager.IsInsidePublicLobbyRoom)
+            {
+                reason = "inside_building_room";
+                return false;
+            }
+
+            reason = "lobby_not_ready";
+            return false;
+        }
+
+        //* این تابع تغییر واقعی وضعیت گیت کلیک فهرست محیط‌ها را همراه نشانی API و وضعیت جاری در لاگ ثبت می‌کند.
+        private void LogRoomSelectionGateIfChanged(bool interactable, string reason, string trigger)
+        {
+            string stateKey = (interactable ? "interactable:" : "blocked:") + reason;
+            if (string.Equals(lastLoggedGateReason, stateKey, StringComparison.Ordinal)) return;
+
+            lastLoggedGateReason = stateKey;
+            string message =
+                "Environment buttons status=" + (interactable ? "interactable" : "blocked")
+                + " | reason=" + reason
+                + " | trigger=" + trigger
+                + " | url=" + ServerConfig.CompletedBuildingsUrl
+                + " | " + BuildRoomSelectionGateDetails();
+
+            if (interactable || string.Equals(reason, "inside_building_room", StringComparison.Ordinal)) NetworkFileLogger.Info("LOBBY_1_ROOM_LIST_UI", message);
+            else NetworkFileLogger.Warning("LOBBY_1_ROOM_LIST_UI", message);
+        }
+
+        //* این تابع وضعیت لحظه‌ای احراز هویت، شبکه، مدیر Realtime و پاسخ ساختمان‌ها را برای عیب‌یابی یکجا توصیف می‌کند.
+        private static string BuildRoomSelectionGateDetails()
+        {
+            RealtimeRoomGameServerManager manager = RealtimeRoomGameServerManager.Instance;
+            string managerDetails = manager == null
+                ? "managerState=<missing> | isRealtimeReady=False | isJoinedRoom=False | isInsidePublicLobbyRoom=False | isSwitchingFromPublicLobby=False | currentRoomId= | responseItems=0"
+                : "managerState=" + RealtimeRoomGameServerManager.CurrentState
+                    + " | isRealtimeReady=" + manager.IsRealtimeReady
+                    + " | isJoinedRoom=" + manager.IsJoinedRoom
+                    + " | isInsidePublicLobbyRoom=" + manager.IsInsidePublicLobbyRoom
+                    + " | isSwitchingFromPublicLobby=" + manager.IsSwitchingFromPublicLobbyToBuildingRoom
+                    + " | currentRoomId=" + (manager.CurrentRoomId ?? string.Empty)
+                    + " | responseItems=" + (manager.CompletedBuildings != null ? manager.CompletedBuildings.Count : 0);
+
+            string routerDetails = StartupNetworkSceneRouter.Instance == null
+                ? "networkRouter=missing"
+                : "networkRouter=" + StartupNetworkSceneRouter.CurrentState;
+
+            return managerDetails
+                + " | " + routerDetails
+                + " | globalAuthState=" + GlobalAuthManager.CurrentAuthState;
         }
 
         #endregion

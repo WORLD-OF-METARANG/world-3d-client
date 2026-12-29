@@ -19,21 +19,47 @@ namespace Network_A.GameServer.WebSocket
         [SerializeField] private bool echoTestMessages = true;
         [SerializeField] private int maxConnections = 20;
 
-        [Header("Connection Liveness")]
-        [SerializeField] private bool enableConnectionLivenessCheck = true;
-        [SerializeField, Min(1f)] private float connectionPingIntervalSeconds = 5f;
-        [SerializeField, Min(2f)] private float connectionLivenessTimeoutSeconds = 15f;
-
         [Header("Debug")]
         [SerializeField] private bool logTextMessages = true;
         [SerializeField] private bool logFullTextMessages = false;
 
+        private readonly object generationLock = new object();
+        private readonly ConcurrentQueue<MainThreadAction> mainThreadActions =
+            new ConcurrentQueue<MainThreadAction>();
         private TcpListener listener;
         private CancellationTokenSource serverCts;
+        private ServerGeneration activeGeneration;
+        private long nextGenerationId;
         private readonly ConcurrentDictionary<string, DedicatedWebSocketConnection> connections =
             new ConcurrentDictionary<string, DedicatedWebSocketConnection>();
 
-        private readonly ConcurrentQueue<Action> mainThreadActions = new ConcurrentQueue<Action>();
+        private sealed class ServerGeneration
+        {
+            private int active = 1;
+
+            public long Id { get; private set; }
+
+            public ServerGeneration(long id)
+            {
+                Id = id;
+            }
+
+            public bool IsActive
+            {
+                get { return Volatile.Read(ref active) != 0; }
+            }
+
+            public void Invalidate()
+            {
+                Interlocked.Exchange(ref active, 0);
+            }
+        }
+
+        private struct MainThreadAction
+        {
+            public ServerGeneration Generation;
+            public Action Action;
+        }
 
         public bool IsListening { get; private set; }
         public int ConnectionCount { get { return connections.Count; } }
@@ -75,11 +101,14 @@ namespace Network_A.GameServer.WebSocket
         //* این تابع اکشن هایی را که از ترد شبکه آمده اند روی ترد اصلی یونیتی اجرا می کند.
         private void Update()
         {
-            while (mainThreadActions.TryDequeue(out Action action))
+            while (mainThreadActions.TryDequeue(out MainThreadAction entry))
             {
+                if (entry.Action == null) continue;
+                if (!IsGenerationActive(entry.Generation)) continue;
+
                 try
                 {
-                    action?.Invoke();
+                    entry.Action();
                 }
                 catch (Exception ex)
                 {
@@ -139,29 +168,62 @@ namespace Network_A.GameServer.WebSocket
                 return;
             }
 
+            TcpListener createdListener = null;
+            CancellationTokenSource createdCts = null;
+            bool acceptLoopStarted = false;
+
             try
             {
                 IPAddress listenAddress = ParseListenAddress(config.listenHost);
 
-                listener = new TcpListener(listenAddress, config.listenPort);
-                listener.Start();
+                createdListener = new TcpListener(listenAddress, config.listenPort);
+                createdListener.Start();
 
-                serverCts = new CancellationTokenSource();
+                createdCts = new CancellationTokenSource();
+                listener = createdListener;
+                serverCts = createdCts;
+                ServerGeneration generation = BeginGeneration();
                 IsListening = true;
 
-                float safePingIntervalSeconds = ResolveConnectionPingIntervalSeconds();
-                float safeLivenessTimeoutSeconds = ResolveConnectionLivenessTimeoutSeconds(safePingIntervalSeconds);
+                Debug.Log("[DedicatedWebSocketServer] Listening | ws://" + config.listenHost + ":" + config.listenPort);
 
-                Debug.Log("[DedicatedWebSocketServer] Listening | ws://" + config.listenHost + ":" + config.listenPort +
-                          " | livenessEnabled=" + enableConnectionLivenessCheck +
-                          " | pingIntervalSeconds=" + safePingIntervalSeconds.ToString("F1") +
-                          " | livenessTimeoutSeconds=" + safeLivenessTimeoutSeconds.ToString("F1"));
-
-                _ = AcceptLoopAsync(serverCts.Token);
+                acceptLoopStarted = true;
+                _ = ObserveAcceptLoopAsync(createdListener, createdCts, generation);
             }
             catch (Exception ex)
             {
                 IsListening = false;
+                InvalidateActiveGeneration();
+
+                try
+                {
+                    if (createdCts != null)
+                    {
+                        createdCts.Cancel();
+                        if (!acceptLoopStarted)
+                        {
+                            createdCts.Dispose();
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    if (createdListener != null)
+                    {
+                        createdListener.Stop();
+                    }
+                }
+                catch
+                {
+                }
+
+                if (ReferenceEquals(serverCts, createdCts)) serverCts = null;
+                if (ReferenceEquals(listener, createdListener)) listener = null;
+
                 Debug.LogError("[DedicatedWebSocketServer] Start failed | " + ex.Message);
             }
         }
@@ -170,17 +232,26 @@ namespace Network_A.GameServer.WebSocket
         [ContextMenu("Stop WebSocket Server")]
         public void StopWebSocketServer()
         {
-            if (!IsListening && listener == null) return;
+            ServerGeneration invalidatedGeneration = InvalidateActiveGeneration();
+
+            if (!IsListening &&
+                listener == null &&
+                serverCts == null &&
+                invalidatedGeneration == null)
+            {
+                return;
+            }
 
             IsListening = false;
 
+            CancellationTokenSource activeCts = serverCts;
+            serverCts = null;
+
             try
             {
-                if (serverCts != null)
+                if (activeCts != null)
                 {
-                    serverCts.Cancel();
-                    serverCts.Dispose();
-                    serverCts = null;
+                    activeCts.Cancel();
                 }
             }
             catch
@@ -201,7 +272,7 @@ namespace Network_A.GameServer.WebSocket
 
             foreach (DedicatedWebSocketConnection connection in connections.Values)
             {
-                _ = connection.CloseAsync("server_stopped");
+                _ = CloseConnectionObservedAsync(connection, "server_stopped");
             }
 
             connections.Clear();
@@ -209,38 +280,63 @@ namespace Network_A.GameServer.WebSocket
             Debug.Log("[DedicatedWebSocketServer] Stopped.");
         }
 
-        //* این تابع یک کانکشن مشخص را با کانکشن آی دی از سمت سرور می بندد.
-        public bool CloseConnectionById(string connectionId, string reason)
-        {
-            if (string.IsNullOrWhiteSpace(connectionId)) return false;
-
-            string safeConnectionId = connectionId.Trim();
-            string safeReason = string.IsNullOrWhiteSpace(reason) ? "server_closed_connection" : reason.Trim();
-
-            if (!connections.TryRemove(safeConnectionId, out DedicatedWebSocketConnection connection))
-            {
-                Debug.LogWarning("[DedicatedWebSocketServer] Close connection skipped | connectionId=" +
-                                 safeConnectionId + " | reason=connection_not_found");
-                return false;
-            }
-
-            Debug.Log("[DedicatedWebSocketServer] Closing connection by id | connectionId=" +
-                      safeConnectionId + " | reason=" + safeReason +
-                      " | count=" + connections.Count);
-
-            _ = connection.CloseAsync(safeReason);
-
-            return true;
-        }
-
         //* این تابع حلقه پذیرش کانکشن های جدید وب سوکت را اجرا می کند.
-        private async Task AcceptLoopAsync(CancellationToken cancellationToken)
+        private async Task ObserveAcceptLoopAsync(
+            TcpListener activeListener,
+            CancellationTokenSource activeCts,
+            ServerGeneration generation)
         {
-            while (!cancellationToken.IsCancellationRequested && IsListening)
+            CancellationToken cancellationToken = activeCts.Token;
+
+            try
+            {
+                await AcceptLoopAsync(activeListener, cancellationToken, generation)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    EnqueueMain(
+                        generation,
+                        () => Debug.LogError(
+                            "[DedicatedWebSocketServer] Accept loop stopped | " + ex.Message));
+                }
+            }
+            finally
             {
                 try
                 {
-                    TcpClient tcpClient = await listener.AcceptTcpClientAsync();
+                    activeCts.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private async Task AcceptLoopAsync(
+            TcpListener activeListener,
+            CancellationToken cancellationToken,
+            ServerGeneration generation)
+        {
+            while (!cancellationToken.IsCancellationRequested &&
+                   generation.IsActive &&
+                   IsListening)
+            {
+                try
+                {
+                    TcpClient tcpClient = await activeListener
+                        .AcceptTcpClientAsync()
+                        .ConfigureAwait(false);
+
+                    if (cancellationToken.IsCancellationRequested ||
+                        !generation.IsActive ||
+                        !IsListening)
+                    {
+                        tcpClient.Close();
+                        break;
+                    }
 
                     if (connections.Count >= Mathf.Max(1, maxConnections))
                     {
@@ -249,20 +345,30 @@ namespace Network_A.GameServer.WebSocket
                         continue;
                     }
 
-                    float safePingIntervalSeconds = ResolveConnectionPingIntervalSeconds();
-                    float safeLivenessTimeoutSeconds = ResolveConnectionLivenessTimeoutSeconds(safePingIntervalSeconds);
+                    DedicatedWebSocketConnection connection;
 
-                    DedicatedWebSocketConnection connection = new DedicatedWebSocketConnection(
-                        tcpClient,
-                        cancellationToken,
-                        enableConnectionLivenessCheck,
-                        safePingIntervalSeconds,
-                        safeLivenessTimeoutSeconds
-                    );
+                    try
+                    {
+                        connection = new DedicatedWebSocketConnection(
+                            tcpClient,
+                            cancellationToken);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            tcpClient.Close();
+                        }
+                        catch
+                        {
+                        }
 
-                    WireConnectionEvents(connection);
+                        continue;
+                    }
 
-                    _ = connection.StartAsync();
+                    WireConnectionEvents(connection, generation);
+
+                    _ = ObserveConnectionStartAsync(connection, generation);
                 }
                 catch (ObjectDisposedException)
                 {
@@ -272,32 +378,58 @@ namespace Network_A.GameServer.WebSocket
                 {
                     if (!cancellationToken.IsCancellationRequested)
                     {
-                        EnqueueMain(() => Debug.LogError("[DedicatedWebSocketServer] Socket error in accept loop."));
+                        EnqueueMain(
+                            generation,
+                            () => Debug.LogError(
+                                "[DedicatedWebSocketServer] Socket error in accept loop."));
                     }
 
                     break;
                 }
                 catch (Exception ex)
                 {
-                    EnqueueMain(() => Debug.LogError("[DedicatedWebSocketServer] Accept failed | " + ex.Message));
+                    EnqueueMain(
+                        generation,
+                        () => Debug.LogError(
+                            "[DedicatedWebSocketServer] Accept failed | " + ex.Message));
                 }
             }
         }
 
         //* این تابع رویدادهای کانکشن را به سرور وصل می کند.
-        private void WireConnectionEvents(DedicatedWebSocketConnection connection)
+        private void WireConnectionEvents(
+            DedicatedWebSocketConnection connection,
+            ServerGeneration generation)
         {
-            connection.Opened += HandleConnectionOpened;
-            connection.TextReceived += HandleTextReceived;
-            connection.Closed += HandleConnectionClosed;
+            connection.Opened += openedConnection =>
+                HandleConnectionOpened(generation, openedConnection);
+            connection.TextReceived += (textConnection, text) =>
+                HandleTextReceived(generation, textConnection, text);
+            connection.Closed += (closedConnection, reason) =>
+                HandleConnectionClosed(generation, closedConnection, reason);
         }
 
         //* این تابع بعد از باز شدن کامل کانکشن وب سوکت اجرا می شود.
-        private void HandleConnectionOpened(DedicatedWebSocketConnection connection)
+        private void HandleConnectionOpened(
+            ServerGeneration generation,
+            DedicatedWebSocketConnection connection)
         {
+            if (!IsGenerationActive(generation))
+            {
+                _ = CloseConnectionObservedAsync(connection, "stale_generation");
+                return;
+            }
+
             connections[connection.ConnectionId] = connection;
 
-            EnqueueMain(() =>
+            if (!IsGenerationActive(generation))
+            {
+                connections.TryRemove(connection.ConnectionId, out DedicatedWebSocketConnection _);
+                _ = CloseConnectionObservedAsync(connection, "stale_generation");
+                return;
+            }
+
+            EnqueueMain(generation, () =>
             {
                 Debug.Log("[DedicatedWebSocketServer] Client connected | connectionId=" +
                           connection.ConnectionId + " | remote=" + connection.RemoteEndPoint +
@@ -308,9 +440,12 @@ namespace Network_A.GameServer.WebSocket
         }
 
         //* این تابع پیام متنی دریافتی از کلاینت را پردازش اولیه می کند.
-        private void HandleTextReceived(DedicatedWebSocketConnection connection, string text)
+        private void HandleTextReceived(
+            ServerGeneration generation,
+            DedicatedWebSocketConnection connection,
+            string text)
         {
-            EnqueueMain(() =>
+            EnqueueMain(generation, () =>
             {
                 if (logTextMessages)
                 {
@@ -330,17 +465,23 @@ namespace Network_A.GameServer.WebSocket
 
                 if (echoTestMessages)
                 {
-                    _ = connection.SendTextAsync("{\"type\":\"server_received\",\"ok\":true}");
+                    _ = SendTextObservedAsync(
+                        connection,
+                        "{\"type\":\"server_received\",\"ok\":true}",
+                        generation);
                 }
             });
         }
 
         //* این تابع بعد از قطع کانکشن کلاینت اجرا می شود.
-        private void HandleConnectionClosed(DedicatedWebSocketConnection connection, string reason)
+        private void HandleConnectionClosed(
+            ServerGeneration generation,
+            DedicatedWebSocketConnection connection,
+            string reason)
         {
             connections.TryRemove(connection.ConnectionId, out DedicatedWebSocketConnection _);
 
-            EnqueueMain(() =>
+            EnqueueMain(generation, () =>
             {
                 Debug.Log("[DedicatedWebSocketServer] Client disconnected | connectionId=" +
                           connection.ConnectionId + " | reason=" + reason +
@@ -368,20 +509,6 @@ namespace Network_A.GameServer.WebSocket
             return text.Substring(valueStart + 1, valueEnd - valueStart - 1);
         }
 
-
-        //* این تابع فاصله پینگ را حتی اگر مقدار قدیمی صحنه صفر باشد روی مقدار امن پنج ثانیه نگه می دارد.
-        private float ResolveConnectionPingIntervalSeconds()
-        {
-            return connectionPingIntervalSeconds > 0f ? Mathf.Max(1f, connectionPingIntervalSeconds) : 5f;
-        }
-
-        //* این تابع مهلت زنده بودن را حتی اگر مقدار قدیمی صحنه صفر باشد روی مقدار امن پانزده ثانیه نگه می دارد.
-        private float ResolveConnectionLivenessTimeoutSeconds(float safePingIntervalSeconds)
-        {
-            float configuredTimeoutSeconds = connectionLivenessTimeoutSeconds > 0f ? connectionLivenessTimeoutSeconds : 15f;
-            return Mathf.Max(safePingIntervalSeconds + 1f, configuredTimeoutSeconds);
-        }
-
         //* این تابع آی پی لیسن را از متن کانفیگ می خواند.
         private IPAddress ParseListenAddress(string listenHost)
         {
@@ -398,10 +525,110 @@ namespace Network_A.GameServer.WebSocket
         }
 
         //* این تابع اکشن های شبکه را برای اجرا روی ترد اصلی یونیتی صف می کند.
-        private void EnqueueMain(Action action)
+        private void EnqueueMain(ServerGeneration generation, Action action)
         {
             if (action == null) return;
-            mainThreadActions.Enqueue(action);
+            if (!IsGenerationActive(generation)) return;
+
+            mainThreadActions.Enqueue(new MainThreadAction
+            {
+                Generation = generation,
+                Action = action
+            });
+        }
+
+        private ServerGeneration BeginGeneration()
+        {
+            ServerGeneration generation;
+            ServerGeneration previous;
+
+            lock (generationLock)
+            {
+                previous = activeGeneration;
+                nextGenerationId += 1;
+                generation = new ServerGeneration(nextGenerationId);
+                activeGeneration = generation;
+            }
+
+            if (previous != null) previous.Invalidate();
+            return generation;
+        }
+
+        private ServerGeneration InvalidateActiveGeneration()
+        {
+            ServerGeneration previous;
+
+            lock (generationLock)
+            {
+                previous = activeGeneration;
+                activeGeneration = null;
+            }
+
+            if (previous != null) previous.Invalidate();
+            return previous;
+        }
+
+        private bool IsGenerationActive(ServerGeneration generation)
+        {
+            if (generation == null || !generation.IsActive) return false;
+
+            lock (generationLock)
+            {
+                return ReferenceEquals(activeGeneration, generation);
+            }
+        }
+
+        private async Task ObserveConnectionStartAsync(
+            DedicatedWebSocketConnection connection,
+            ServerGeneration generation)
+        {
+            try
+            {
+                await connection.StartAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                EnqueueMain(
+                    generation,
+                    () => Debug.LogError(
+                        "[DedicatedWebSocketServer] Connection start failed | " + ex.Message));
+            }
+        }
+
+        private static async Task CloseConnectionObservedAsync(
+            DedicatedWebSocketConnection connection,
+            string reason)
+        {
+            if (connection == null) return;
+
+            try
+            {
+                await connection.CloseAsync(reason).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        private async Task SendTextObservedAsync(
+            DedicatedWebSocketConnection connection,
+            string text,
+            ServerGeneration generation)
+        {
+            if (connection == null) return;
+
+            try
+            {
+                await connection.SendTextAsync(text).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                EnqueueMain(
+                    generation,
+                    () => Debug.LogWarning(
+                        "[DedicatedWebSocketServer] Echo send failed | connectionId=" +
+                        connection.ConnectionId + " | " + ex.Message));
+            }
         }
 
         //* این تابع هنگام حذف آبجکت، وب سوکت سرور را متوقف می کند.

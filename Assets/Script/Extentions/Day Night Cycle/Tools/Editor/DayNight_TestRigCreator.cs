@@ -42,8 +42,10 @@ namespace Meta.EditorTools
             var existing = GameObject.Find(RIG_ROOT_NAME);
             if (existing != null && !forceRecreate)
             {
+                RepairExistingRig(existing);
                 Selection.activeGameObject = existing;
-                Debug.Log($"[DayNight] Controls already set up ({RIG_ROOT_NAME}). Alt+click this menu to force recreate.");
+                Debug.Log($"[DayNight] Rig already present ({RIG_ROOT_NAME}) - repaired sun/refs. " +
+                          "Alt+click this menu to force recreate.");
                 DayNight_ControlPanel_Setup.BuildOrSelect(false);
                 return;
             }
@@ -154,33 +156,109 @@ namespace Meta.EditorTools
             return null;
         }
 
+        /// <summary>
+        /// Non-destructive repair of an existing rig: keep all authored values, but point the cycle
+        /// at an ENABLED directional light (never a disabled RadarBoostLight), keep the visible disc
+        /// wired, and mark the components dirty so the scene can be saved.
+        /// </summary>
+        private static void RepairExistingRig(GameObject rigRoot)
+        {
+            var dayNight = rigRoot.GetComponent<Meta_DayNightCycle>();
+            bool createdCycle = false;
+            if (dayNight == null)
+            {
+                dayNight = Undo.AddComponent<Meta_DayNightCycle>(rigRoot);
+                createdCycle = true;
+            }
+
+            var tool = rigRoot.GetComponent<DayNight_SceneTool>();
+            if (tool == null) tool = Undo.AddComponent<DayNight_SceneTool>(rigRoot);
+            tool.ButtonsWiredExternally = true;
+
+            Light sun = FindOrCreateSun(rigRoot);
+            if (sun != null)
+            {
+                if (dayNight.Sun != sun)
+                {
+                    Debug.Log($"[DayNight] Rig sun repaired: '{(dayNight.Sun != null ? dayNight.Sun.name : "None")}' " +
+                              $"-> '{sun.name}' (enabled directional light).");
+                    dayNight.Sun = sun;
+                }
+
+                RenderSettings.sun = sun;
+            }
+
+            if (dayNight.VisibleSun == null)
+            {
+                var disc = FindAnyGameObject(Meta_DayNightCycle.SUN_DISC_NAME);
+                if (disc != null)
+                {
+                    dayNight.VisibleSun = disc.transform;
+                    Debug.Log($"[DayNight] Visible sun disc re-wired: '{disc.name}'.");
+                }
+            }
+
+            // Only a brand-new component gets the lobby's owner default. An existing rig keeps its
+            // authored authority so a visitor scene is never silently promoted.
+            if (createdCycle)
+                dayNight.AuthorityMode = Meta.EnvironmentAuthorityMode.LocalAuthoritySimulate;
+
+            EditorUtility.SetDirty(dayNight);
+            EditorUtility.SetDirty(tool);
+        }
+
+        private static bool IsUsableDirectional(Light light)
+        {
+            return light != null
+                && light.type == LightType.Directional
+                && light.enabled
+                && light.gameObject.activeInHierarchy;
+        }
+
         private static Light FindOrCreateSun(GameObject rigRoot)
         {
-            Light sun = null;
-            foreach (var l in Object.FindObjectsByType<Light>(FindObjectsSortMode.None))
-            {
-                if (l != null && l.type == LightType.Directional) { sun = l; break; }
-            }
+            // 1) The scene's main light is the canonical sun when it is usable.
+            Light sun = IsUsableDirectional(RenderSettings.sun) ? RenderSettings.sun : null;
 
+            // 2) Otherwise the best ENABLED directional light. RadarBoostLight is minimap-only
+            //    (straight down, no shadows) and is explicitly penalized; a disabled light is never
+            //    picked, because the cycle would be invisible.
             if (sun == null)
             {
-                var sunGO = new GameObject(Meta_DayNightCycle.SUN_LIGHT_NAME);
-                Undo.RegisterCreatedObjectUndo(sunGO, "Create Sun");
-                sunGO.transform.SetParent(rigRoot.transform, false);
-                sunGO.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
-                sun = sunGO.AddComponent<Light>();
-                sun.type = LightType.Directional;
-                sun.intensity = 1.2f;
-                sun.shadows = LightShadows.Soft;   // shadows are mandatory
-                sun.shadowStrength = 0.9f;
-                sun.shadowBias = 0.05f;
-                sun.shadowNormalBias = 0.5f;
-            }
-            else if (sun.transform.parent != rigRoot.transform)
-            {
-                Undo.SetTransformParent(sun.transform, rigRoot.transform, "Parent Sun to Rig");
+                int bestScore = int.MinValue;
+                foreach (var l in Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                {
+                    if (!IsUsableDirectional(l)) continue;
+
+                    int score = 0;
+                    if (l.name.IndexOf("Directional", System.StringComparison.OrdinalIgnoreCase) >= 0) score += 10;
+                    if (l.name.IndexOf("Sun", System.StringComparison.OrdinalIgnoreCase) >= 0) score += 5;
+                    if (l.name.IndexOf("RadarBoost", System.StringComparison.OrdinalIgnoreCase) >= 0) score -= 100;
+                    if (l.shadows != LightShadows.None) score += 2;
+                    if (l.intensity > 0f) score += 1;
+
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        sun = l;
+                    }
+                }
             }
 
+            if (sun != null) return sun;
+
+            // 3) No usable scene sun: create one under the rig (the only case where parenting is safe).
+            var sunGO = new GameObject(Meta_DayNightCycle.SUN_LIGHT_NAME);
+            Undo.RegisterCreatedObjectUndo(sunGO, "Create Sun");
+            sunGO.transform.SetParent(rigRoot.transform, false);
+            sunGO.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+            sun = sunGO.AddComponent<Light>();
+            sun.type = LightType.Directional;
+            sun.intensity = 1.2f;
+            sun.shadows = LightShadows.Soft;   // shadows are mandatory
+            sun.shadowStrength = 0.9f;
+            sun.shadowBias = 0.05f;
+            sun.shadowNormalBias = 0.5f;
             return sun;
         }
 

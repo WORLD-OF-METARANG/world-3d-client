@@ -31,19 +31,22 @@ namespace Meta.EditorTools
 
             if (forceRecreate)
             {
-                var oldRoot = GameObject.Find(ROOT_NAME);
-                var oldHud = GameObject.Find(HUD_NAME);
+                var oldRoot = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);
+                var oldHud = MetaModuleTestUI_Menus.FindObject(HUD_NAME);
                 if (oldRoot != null) Undo.DestroyObjectImmediate(oldRoot);
                 if (oldHud != null) Undo.DestroyObjectImmediate(oldHud);
             }
 
-            var root = GameObject.Find(ROOT_NAME);
+            // Inactive-aware lookup: after MetaModuleTestUI_Menus.ApplyDefaultHidden the runner sits
+            // INACTIVE in the scene, where GameObject.Find can no longer see it.
+            var root = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);
             if (root != null)
             {
                 RepairRunner(root);
                 Selection.activeGameObject = root;
+                MetaModuleTestUI_Menus.ApplyDefaultHidden(ROOT_NAME, HUD_NAME);
                 EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
-                Debug.Log("[MiniMapControl] Control panel already present - re-wired to the real Meta_MiniMap rig.");
+                Debug.Log("[MiniMapControl] Control panel already present - re-wired to the real Meta_MiniMap rig and hidden by default (Tools/Meta/MiniMap/Show Control UI).");
                 return;
             }
 
@@ -55,9 +58,25 @@ namespace Meta.EditorTools
 
             CreateHUD(root);
 
+            // Test control UI must never ship visible (it would stack with the other two cards).
+            MetaModuleTestUI_Menus.ApplyDefaultHidden(ROOT_NAME, HUD_NAME);
+
             Selection.activeGameObject = root;
             EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
-            Debug.Log($"[MiniMapControl] Created {ROOT_NAME}. Play -> use ON/OFF.");
+            Debug.Log($"[MiniMapControl] Created {ROOT_NAME}, hidden by default. Play -> Meta Test burger or Tools/Meta/MiniMap/Show Control UI.");
+        }
+
+        /// <summary>Wiring-only entry for the Tools menus (NO card creation).</summary>
+        internal static void Rewire()
+        {
+            var root = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);
+            if (root == null)
+            {
+                Debug.Log("[MiniMapControl] No control runner in scene - nothing to rewire.");
+                return;
+            }
+            RepairRunner(root);
+            Debug.Log("[MiniMapControl] Runner re-wired to the real Meta_MiniMap rig.");
         }
 
         /// <summary>
@@ -75,7 +94,7 @@ namespace Meta.EditorTools
 
             runner.ButtonsWiredExternally = true;
 
-            var hudCanvas = GameObject.Find(HUD_NAME);
+            var hudCanvas = MetaModuleTestUI_Menus.FindObject(HUD_NAME);   // inactive-aware
             var panelTransform = hudCanvas != null ? hudCanvas.transform.Find(PANEL_NAME) : null;
 
             if (panelTransform != null)
@@ -125,7 +144,7 @@ namespace Meta.EditorTools
 
         private static void CreateHUD(GameObject root)
         {
-            var canvasGO = GameObject.Find(HUD_NAME);
+            var canvasGO = MetaModuleTestUI_Menus.FindObject(HUD_NAME);   // inactive-aware
             if (canvasGO == null)
             {
                 canvasGO = new GameObject(HUD_NAME);

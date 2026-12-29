@@ -8,11 +8,12 @@ using Network_A.Bootstrap;
 using Network_A.Realtime.Controllers;
 using Network_A.Tests.Realtime;
 using Network_A.UI;
+using Network_A.Avatar;
 using UnityEngine;
 
 namespace Network_A.DedicatedGameServer.Client
 {
-    public class DedicatedRemotePlayerViewController : MonoBehaviour
+    public class DedicatedRemotePlayerViewController : MonoBehaviour, ILocalAvatarPublisher
     {
         [Header("References")]
         [SerializeField] private DedicatedGameServerWsClient wsClient;
@@ -102,6 +103,10 @@ namespace Network_A.DedicatedGameServer.Client
         private readonly Dictionary<string, float> dict_remoteLastSeenTimeByPlayerId = new Dictionary<string, float>();
         private readonly Dictionary<string, float> dict_remoteLastDedicatedStateTimeByPlayerId = new Dictionary<string, float>();
         private readonly Dictionary<string, string> dict_remoteNamesByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_remoteAvatarIdByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_remoteAvatarRevByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_lastLoggedRemoteAvatarIdByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_appliedRemoteAvatarKeyByPlayerId = new Dictionary<string, string>();
         private readonly Dictionary<string, float> dict_suppressedRemoteRespawnUntilByPlayerId = new Dictionary<string, float>();
         private float nextSuppressedRemoteRemovalCheckTime;
         private bool realtimeReconnectInProgress;
@@ -109,7 +114,10 @@ namespace Network_A.DedicatedGameServer.Client
         private bool remoteCleanupAppliedForCurrentExit;
         private float nextRemoteTimeoutStaleLogTime;
         private float nextRemoteRecoveryPreserveLogTime;
-        private float nextRemoteStateSilenceLogTime;
+        private string localAvatarId = string.Empty;
+        private string localAvatarRevision = string.Empty;
+        private string lastPublishedAvatarId = string.Empty;
+        private string lastPublishedAvatarRevision = string.Empty;
 
         public event Action<string, string> DedicatedRemotePlayerJoinedForUi;
         public event Action<string, string> DedicatedRemotePlayerLeftForUi;
@@ -330,6 +338,7 @@ namespace Network_A.DedicatedGameServer.Client
         {
             ResolveReferences();
             ApplyLegacySenderPolicy();
+            BindLocalAvatarPublisher();
 
             bool wasRealtimeReconnectInProgress = realtimeReconnectInProgress;
             remoteCleanupAppliedForCurrentExit = false;
@@ -575,9 +584,77 @@ namespace Network_A.DedicatedGameServer.Client
         //* این تابع پیام وضعیت ریموت را به کلون سه بعدی اعمال می کند.
         private void HandleRemotePlayerStateReceived(DedicatedRemotePlayerState state)
         {
+            if (state == null) return;
+
+            string receivedPlayerId = state.ResolvePlayerId();
+            string playerId = receivedPlayerId;
+            string receivedAvatarId = string.IsNullOrWhiteSpace(state.avatarId)
+                ? string.Empty
+                : state.avatarId.Trim();
+            string receivedAvatarRev = string.IsNullOrWhiteSpace(state.avatarRev)
+                ? string.Empty
+                : state.avatarRev.Trim();
+
+            if (!string.IsNullOrEmpty(playerId))
+            {
+                string cachedAvatarId = string.Empty;
+                string cachedAvatarRev = string.Empty;
+
+                if (string.IsNullOrEmpty(receivedAvatarId) &&
+                    dict_remoteAvatarIdByPlayerId.TryGetValue(playerId, out cachedAvatarId) &&
+                    !string.IsNullOrWhiteSpace(cachedAvatarId))
+                {
+                    // Empty incoming avatar must never clear a previously known remote avatar.
+                    receivedAvatarId = cachedAvatarId;
+                    if (string.IsNullOrEmpty(receivedAvatarRev) &&
+                        dict_remoteAvatarRevByPlayerId.TryGetValue(playerId, out cachedAvatarRev))
+                    {
+                        receivedAvatarRev = cachedAvatarRev ?? string.Empty;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(receivedAvatarId))
+                {
+                    if (string.IsNullOrEmpty(receivedAvatarRev) &&
+                        dict_remoteAvatarIdByPlayerId.TryGetValue(playerId, out cachedAvatarId) &&
+                        string.Equals(cachedAvatarId, receivedAvatarId, StringComparison.Ordinal) &&
+                        dict_remoteAvatarRevByPlayerId.TryGetValue(playerId, out cachedAvatarRev))
+                    {
+                        receivedAvatarRev = cachedAvatarRev ?? string.Empty;
+                    }
+
+                    dict_remoteAvatarIdByPlayerId[playerId] = receivedAvatarId;
+                    dict_remoteAvatarRevByPlayerId[playerId] = receivedAvatarRev;
+                }
+
+                if (!dict_lastLoggedRemoteAvatarIdByPlayerId.TryGetValue(playerId, out string lastLoggedAvatarId) ||
+                    !string.Equals(lastLoggedAvatarId, receivedAvatarId, StringComparison.Ordinal))
+                {
+                    dict_lastLoggedRemoteAvatarIdByPlayerId[playerId] = receivedAvatarId;
+                    Debug.Log("REMOTE_STATE id=" + receivedAvatarId + " playerId=" + SafeForLog(playerId) +
+                              AvatarValidationSyncHook.CorrelationSuffix(
+                                  playerId: playerId,
+                                  roomId: string.IsNullOrWhiteSpace(state.roomId) && wsClient != null ? wsClient.RoomId : state.roomId,
+                                  sequence: state.sequence.ToString(),
+                                  avatarId: receivedAvatarId,
+                                  avatarRev: receivedAvatarRev));
+                }
+            }
+            else
+            {
+                Debug.Log("REMOTE_STATE id=" + receivedAvatarId + " playerId=" + SafeForLog(receivedPlayerId) +
+                          AvatarValidationSyncHook.CorrelationSuffix(
+                              playerId: receivedPlayerId,
+                              roomId: string.IsNullOrWhiteSpace(state.roomId) && wsClient != null ? wsClient.RoomId : state.roomId,
+                              sequence: state.sequence.ToString(),
+                              avatarId: receivedAvatarId,
+                              avatarRev: receivedAvatarRev));
+            }
+
+            state.avatarId = receivedAvatarId;
+            state.avatarRev = receivedAvatarRev;
+
             if (!CanApplyRemoteState(state)) return;
 
-            string playerId = state.ResolvePlayerId();
             ClearSuppressedRemoteRespawn(playerId, "dedicated_state_received");
             CancelPendingDedicatedLeftAfterFreshState(playerId, "dedicated_state_received");
 
@@ -612,7 +689,304 @@ namespace Network_A.DedicatedGameServer.Client
 
             if (logRemoteApply)
             {
-                Log("Remote player view updated | playerId=" + SafeForLog(playerId) + " | sequence=" + state.sequence + " | pos=" + state.Position);
+                Log("Remote player view updated | playerId=" + SafeForLog(playerId) +
+                    " | sequence=" + state.sequence +
+                    " | pos=" + state.Position +
+                    " | avatarId=" + AvatarValidationSyncHook.FormatValue(receivedAvatarId) +
+                    " | avatarRev=" + AvatarValidationSyncHook.FormatValue(receivedAvatarRev) +
+                    AvatarValidationSyncHook.CorrelationSuffix(
+                        playerId: playerId,
+                        roomId: string.IsNullOrWhiteSpace(state.roomId) && wsClient != null ? wsClient.RoomId : state.roomId,
+                        sequence: state.sequence.ToString(),
+                        avatarId: receivedAvatarId,
+                        avatarRev: receivedAvatarRev));
+            }
+
+            if (!string.IsNullOrEmpty(receivedAvatarId))
+            {
+                MetaAvatarNetSync remoteNetSync = ResolveRemoteAvatarNetSync(playerId);
+                if (remoteNetSync != null)
+                {
+                    RequestRemoteAvatarApply(playerId, remoteNetSync, receivedAvatarId, receivedAvatarRev, state.sequence);
+                }
+                else
+                {
+                    Debug.Log("FAIL id=" + receivedAvatarId + " reason=remote_player_not_found");
+                }
+            }
+        }
+
+        //* Applies a remote avatar selection only once MetaAvatarNetSync confirms success.
+        private void RequestRemoteAvatarApply(
+            string playerId,
+            MetaAvatarNetSync remoteNetSync,
+            string avatarId,
+            string avatarRev,
+            long sequence = 0)
+        {
+            if (string.IsNullOrWhiteSpace(playerId) ||
+                remoteNetSync == null ||
+                string.IsNullOrWhiteSpace(avatarId))
+            {
+                return;
+            }
+
+            string safePlayerId = playerId.Trim();
+            string safeAvatarId = avatarId.Trim();
+            string safeAvatarRev = string.IsNullOrWhiteSpace(avatarRev)
+                ? string.Empty
+                : avatarRev.Trim();
+            string avatarKey =
+                remoteNetSync.GetInstanceID() + "|" + safeAvatarId + "|" + safeAvatarRev;
+
+            if (dict_appliedRemoteAvatarKeyByPlayerId.TryGetValue(safePlayerId, out string appliedKey) &&
+                string.Equals(appliedKey, avatarKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (IsRemoteAvatarSelectionApplied(remoteNetSync, safeAvatarId, safeAvatarRev))
+            {
+                dict_appliedRemoteAvatarKeyByPlayerId[safePlayerId] = avatarKey;
+                return;
+            }
+
+            // A pending or failed attempt must not poison retries for the same selection.
+            dict_appliedRemoteAvatarKeyByPlayerId.Remove(safePlayerId);
+            Debug.Log("REMOTE_APPLY id=" + safeAvatarId + " playerId=" + SafeForLog(safePlayerId) +
+                      AvatarValidationSyncHook.CorrelationSuffix(
+                          playerId: safePlayerId,
+                          roomId: wsClient != null ? wsClient.RoomId : null,
+                          sequence: sequence > 0 ? sequence.ToString() : null,
+                          avatarId: safeAvatarId,
+                          avatarRev: safeAvatarRev,
+                          extra: "remotePlayerObject=" + remoteNetSync.gameObject.name));
+            remoteNetSync.ApplyRemoteAvatarSelection(safeAvatarId, safeAvatarRev);
+
+            // Local/entry applies complete synchronously; downloads record success on the
+            // next state update after MetaAvatarNetSync commits the selection.
+            if (IsRemoteAvatarSelectionApplied(remoteNetSync, safeAvatarId, safeAvatarRev))
+            {
+                dict_appliedRemoteAvatarKeyByPlayerId[safePlayerId] = avatarKey;
+            }
+        }
+
+        static bool IsRemoteAvatarSelectionApplied(
+            MetaAvatarNetSync remoteNetSync,
+            string avatarId,
+            string avatarRev)
+        {
+            if (remoteNetSync == null) return false;
+
+            string selectedId = remoteNetSync.SelectedProductId ?? string.Empty;
+            string selectedRev = remoteNetSync.SelectedProductRevision ?? string.Empty;
+            return string.Equals(selectedId, avatarId ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(selectedRev, avatarRev ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        //* این تابع فقط کش آواتار یک ریموت حذف شده را پاک می کند.
+        private void ClearRemoteAvatarCacheForPlayer(string playerId)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            string safePlayerId = playerId.Trim();
+            dict_remoteAvatarIdByPlayerId.Remove(safePlayerId);
+            dict_remoteAvatarRevByPlayerId.Remove(safePlayerId);
+            dict_lastLoggedRemoteAvatarIdByPlayerId.Remove(safePlayerId);
+            dict_appliedRemoteAvatarKeyByPlayerId.Remove(safePlayerId);
+        }
+
+        //* این تابع کش آواتار همه ریموت ها را هنگام پاکسازی یا قطع اتصال پاک می کند.
+        private void ClearAllRemoteAvatarCaches()
+        {
+            dict_remoteAvatarIdByPlayerId.Clear();
+            dict_remoteAvatarRevByPlayerId.Clear();
+            dict_lastLoggedRemoteAvatarIdByPlayerId.Clear();
+            dict_appliedRemoteAvatarKeyByPlayerId.Clear();
+        }
+
+        //* این تابع یک MetaAvatarNetSync روی یک ریموت پلیر پیدا می کند (Applier غیرلوکال).
+        MetaAvatarNetSync ResolveRemoteAvatarNetSync(string playerId)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return null;
+
+            GameObject remoteGame = FindRemotePlayerGameObject(playerId);
+            if (remoteGame == null) return null;
+
+            MetaAvatarNetSync netSync = remoteGame.GetComponent<MetaAvatarNetSync>();
+            if (netSync == null) netSync = remoteGame.GetComponentInChildren<MetaAvatarNetSync>(true);
+            if (netSync == null) netSync = remoteGame.AddComponent<MetaAvatarNetSync>();
+            if (netSync == null) return null;
+
+            MetaAvatarApplier applier = netSync.GetComponent<MetaAvatarApplier>();
+            if (applier == null) applier = netSync.GetComponentInChildren<MetaAvatarApplier>(true);
+            if (applier == null) applier = remoteGame.GetComponent<MetaAvatarApplier>();
+            if (applier == null) applier = remoteGame.GetComponentInChildren<MetaAvatarApplier>(true);
+            if (applier == null) applier = netSync.gameObject.AddComponent<MetaAvatarApplier>();
+
+            if (applier != null && applier.VisualRoot == null)
+            {
+                Transform visual = remoteGame.transform.Find("Visual");
+                applier.VisualRoot = visual != null ? visual : remoteGame.transform;
+            }
+
+            return netSync;
+        }
+
+        static string SanitizeRemoteObjectName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "Player";
+            return value.Trim()
+                .Replace("/", "_").Replace("\\", "_").Replace(":", "_").Replace("*", "_")
+                .Replace("?", "_").Replace("\"", "_").Replace("<", "_").Replace(">", "_").Replace("|", "_");
+        }
+
+        GameObject FindRemotePlayerGameObject(string playerId)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return null;
+            string safePlayerId = playerId.Trim();
+
+            // 1) Authoritative lookup: G7ThreeDModeController owns the remote map.
+            if (threeDModeController != null &&
+                threeDModeController.TryGetRemotePlayerObject(safePlayerId, out GameObject mappedPlayer) &&
+                mappedPlayer != null)
+            {
+                return mappedPlayer;
+            }
+
+            // 2) Fallback: Remote_Player_* clones matched by id or cached display name.
+            dict_remoteNamesByPlayerId.TryGetValue(safePlayerId, out string cachedDisplayName);
+            string displayName = ResolveRemoteDisplayName(safePlayerId, null);
+            string expectedObjectName = "Remote_Player_" + SanitizeRemoteObjectName(displayName);
+            string safeIdToken = SanitizeRemoteObjectName(safePlayerId);
+            string safeDisplayToken = SanitizeRemoteObjectName(cachedDisplayName ?? displayName);
+
+            GameObject[] all = UnityEngine.Object.FindObjectsOfType<GameObject>(true);
+            GameObject partialMatch = null;
+            for (int i = 0; i < all.Length; i++)
+            {
+                GameObject candidate = all[i];
+                if (candidate == null) continue;
+                if (!candidate.name.StartsWith("Remote_Player_", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (string.Equals(candidate.name, expectedObjectName, StringComparison.OrdinalIgnoreCase))
+                    return candidate;
+
+                if (candidate.name.IndexOf(safePlayerId, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return candidate;
+
+                if (candidate.name.IndexOf(safeIdToken, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return candidate;
+
+                if (partialMatch == null &&
+                    !string.IsNullOrWhiteSpace(safeDisplayToken) &&
+                    candidate.name.IndexOf(safeDisplayToken, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    partialMatch = candidate;
+                }
+            }
+
+            return partialMatch;
+        }
+
+        //* این تابع پیام محلی (از MetaAvatarNetSync) را به عنوان انتخاب لوکال ثبت می کند.
+        public void PublishLocalAvatar(string avatarId, string avatarRevision)
+        {
+            if (string.IsNullOrWhiteSpace(avatarId)) return;
+
+            string safeAvatarId = avatarId.Trim();
+            string safeAvatarRevision = string.IsNullOrWhiteSpace(avatarRevision)
+                ? string.Empty
+                : avatarRevision.Trim();
+
+            lastPublishedAvatarId = safeAvatarId;
+            lastPublishedAvatarRevision = safeAvatarRevision;
+            localAvatarId = safeAvatarId;
+            localAvatarRevision = safeAvatarRevision;
+            if (wsClient != null)
+            {
+                wsClient.CacheLocalAvatar(safeAvatarId, safeAvatarRevision);
+            }
+
+            ForceLocalAvatarPublish();
+            Debug.Log("PUBLISH id=" + safeAvatarId +
+                      AvatarValidationSyncHook.CorrelationSuffix(
+                          playerId: wsClient != null ? wsClient.PlayerId : null,
+                          roomId: wsClient != null ? wsClient.RoomId : null,
+                          avatarId: safeAvatarId,
+                          avatarRev: safeAvatarRevision));
+            Log("Local avatar published through the dedicated publisher | avatarId=" + safeAvatarId +
+                " | rev=" + AvatarValidationSyncHook.FormatValue(lastPublishedAvatarRevision) +
+                AvatarValidationSyncHook.CorrelationSuffix(
+                    playerId: wsClient != null ? wsClient.PlayerId : null,
+                    roomId: wsClient != null ? wsClient.RoomId : null,
+                    avatarId: safeAvatarId,
+                    avatarRev: safeAvatarRevision));
+        }
+
+        void ForceLocalAvatarPublish()
+        {
+            // Make the next local state send include the avatar selection even
+            // when position/rotation are unchanged.
+            hasLastSentState = false;
+            nextSendTime = 0f;
+            ResolveLocalAvatarSelection();
+        }
+
+        void ResolveLocalAvatarSelection()
+        {
+            if (!string.IsNullOrWhiteSpace(lastPublishedAvatarId))
+            {
+                localAvatarId = lastPublishedAvatarId.Trim();
+                localAvatarRevision = string.IsNullOrWhiteSpace(lastPublishedAvatarRevision)
+                    ? string.Empty
+                    : lastPublishedAvatarRevision.Trim();
+            }
+            else
+            {
+                if (threeDModeController == null) return;
+                Transform localTransform = threeDModeController.GetLocalPlayerTransform();
+                if (localTransform == null) return;
+
+                MetaAvatarNetSync netSync = localTransform.GetComponent<MetaAvatarNetSync>();
+                if (netSync == null) netSync = localTransform.GetComponentInChildren<MetaAvatarNetSync>(true);
+                if (netSync == null) return;
+
+                string resolvedId = string.IsNullOrWhiteSpace(netSync.SelectedProductId)
+                    ? string.Empty
+                    : netSync.SelectedProductId.Trim();
+                if (string.IsNullOrEmpty(resolvedId))
+                {
+                    localAvatarId = string.Empty;
+                    localAvatarRevision = string.Empty;
+                    return;
+                }
+
+                localAvatarId = resolvedId;
+                localAvatarRevision = string.IsNullOrWhiteSpace(netSync.SelectedProductRevision)
+                    ? string.Empty
+                    : netSync.SelectedProductRevision.Trim();
+            }
+
+            if (wsClient != null && !string.IsNullOrWhiteSpace(localAvatarId))
+            {
+                wsClient.CacheLocalAvatar(localAvatarId, localAvatarRevision);
+            }
+        }
+
+        void BindLocalAvatarPublisher()
+        {
+            if (wsClient == null || !wsClient.IsAuthenticated) return;
+
+            Transform localTransform = threeDModeController != null ? threeDModeController.GetLocalPlayerTransform() : null;
+            if (localTransform == null) return;
+
+            MetaAvatarNetSync netSync = localTransform.GetComponent<MetaAvatarNetSync>();
+            if (netSync == null) netSync = localTransform.GetComponentInChildren<MetaAvatarNetSync>(true);
+            if (netSync != null)
+            {
+                netSync.BindLocalPublisher(this);
+                Log("Local avatar publisher bound | avatarId=" + localAvatarId + " | rev=" + localAvatarRevision);
             }
         }
 
@@ -839,12 +1213,15 @@ namespace Network_A.DedicatedGameServer.Client
                 float dt = Mathf.Max(0.0001f, Time.unscaledTime - lastStateHeartbeatSendTime);
                 if (hasLastSentState) velocity = (position - lastSentPosition) / dt;
 
+                ResolveLocalAvatarSelection();
                 bool sent = await wsClient.SendPlayerStateAsync(
                     position,
                     rotation,
                     velocity,
                     localSequence,
-                    localSendCts != null ? localSendCts.Token : CancellationToken.None);
+                    localSendCts != null ? localSendCts.Token : CancellationToken.None,
+                    localAvatarId,
+                    localAvatarRevision);
 
                 if (sent)
                 {
@@ -854,9 +1231,19 @@ namespace Network_A.DedicatedGameServer.Client
                     hasLastSentState = true;
                 }
 
-                if (logLocalSend)
+                if (logLocalSend || AvatarValidationSyncHook.CorrelationEnabled)
                 {
-                    Log("Local player_state sent | sequence=" + localSequence + " | sent=" + sent + " | pos=" + position);
+                    Log("Local player_state sent | sequence=" + localSequence +
+                        " | sent=" + sent +
+                        " | pos=" + position +
+                        " | avatarId=" + AvatarValidationSyncHook.FormatValue(localAvatarId) +
+                        " | avatarRev=" + AvatarValidationSyncHook.FormatValue(localAvatarRevision) +
+                        AvatarValidationSyncHook.CorrelationSuffix(
+                            playerId: wsClient != null ? wsClient.PlayerId : null,
+                            roomId: wsClient != null ? wsClient.RoomId : null,
+                            sequence: localSequence.ToString(),
+                            avatarId: localAvatarId,
+                            avatarRev: localAvatarRevision));
                 }
 
                 LogLocalMovementSendToLogText(sent, position, rotation, velocity);
@@ -1008,7 +1395,7 @@ namespace Network_A.DedicatedGameServer.Client
             Log("WebGL visibility resumed. Immediate local player_state requested.");
         }
 
-        //* هنگام وقفه موقت مختصات، حضور ریموت را حفظ می کند؛ خروج قطعی در مسیرهای مجزای سرور اعمال می شود.
+        //* این تابع بعد از سکوت امن وضعیت، نمایش ریموت را موقتاً غیرفعال می‌کند ولی شیء را تا پایان مهلت بازیابی نگه می‌دارد.
         private void DeactivateStateSilentRemotePlayers()
         {
             if (!deactivateRemotePlayerWhenStateSilent) return;
@@ -1027,29 +1414,33 @@ namespace Network_A.DedicatedGameServer.Client
                 return;
             }
 
-            // Silence is not an authoritative player-left event. Keep the last
-            // accepted visual pose and wait for a fresh Dedicated state update.
-            // Genuine leave, room exit, and confirmed registry cleanup remain unchanged.
+            // همان رفتار آزموده‌شده قبلی حفظ می‌شود: سکوت وضعیت پس از آستانه امن،
+            // فقط نمایش ریموت را موقتاً غیرفعال می‌کند و شیء تا پایان مهلت ۲۱۰ ثانیه‌ای نگه داشته می‌شود.
+
             float silenceSeconds = ResolveRemotePlayerDeactivateSilenceSeconds();
             float now = Time.unscaledTime;
-            int stateSilentPlayerCount = 0;
 
             foreach (KeyValuePair<string, float> pair in dict_remoteLastDedicatedStateTimeByPlayerId)
             {
                 if (set_remoteBrowserHiddenPlayerIds.Contains(pair.Key)) continue;
                 if (now - pair.Value <= silenceSeconds) continue;
-                stateSilentPlayerCount++;
-            }
 
-            // Log at most once per diagnostic interval, never hide a known player.
-            if (stateSilentPlayerCount > 0 && verboseLogs &&
-                now >= nextRemoteStateSilenceLogTime)
-            {
-                nextRemoteRecoveryPreserveLogTime =
-                    now + Mathf.Max(10f, remoteTimeoutStaleLogIntervalSeconds);
-                Log("DEDICATED_REMOTE_STATE_STALE_AVATAR_PRESERVED=PASS | count=" +
-                    stateSilentPlayerCount + " | thresholdSeconds=" +
-                    silenceSeconds.ToString("F2"));
+                bool changed =
+                    threeDModeController.SetRemotePlayerActive(
+                        pair.Key,
+                        false
+                    );
+
+                if (!changed) continue;
+
+                Log(
+                    "Remote player temporarily deactivated after dedicated state silence | playerId=" +
+                    SafeForLog(pair.Key) +
+                    " | silenceSeconds=" +
+                    (now - pair.Value).ToString("F2") +
+                    " | thresholdSeconds=" +
+                    silenceSeconds.ToString("F2")
+                );
             }
         }
 
@@ -1160,6 +1551,7 @@ namespace Network_A.DedicatedGameServer.Client
             realtimeReconnectFailedPermanently = true;
             isDedicatedGameplayActive = false;
             StopLocalStateSending("realtime_reconnect_failed_permanently");
+            ClearAllRemoteAvatarCaches();
 
             if (!clearRemotePlayersAfterPermanentReconnectFailure)
             {
@@ -1435,6 +1827,7 @@ namespace Network_A.DedicatedGameServer.Client
             dict_remoteLastDedicatedStateTimeByPlayerId.Clear();
             dict_remoteNamesByPlayerId.Clear();
             set_remoteBrowserHiddenPlayerIds.Clear();
+            ClearAllRemoteAvatarCaches();
 
             if (!shouldClearSceneRemotes)
             {
@@ -1458,6 +1851,7 @@ namespace Network_A.DedicatedGameServer.Client
             dict_remoteLastDedicatedStateTimeByPlayerId.Clear();
             dict_remoteNamesByPlayerId.Clear();
             set_remoteBrowserHiddenPlayerIds.Clear();
+            ClearAllRemoteAvatarCaches();
             threeDModeController?.ClearRemotePlayers();
         }
 
@@ -1828,6 +2222,7 @@ namespace Network_A.DedicatedGameServer.Client
             dict_remoteLastSeenTimeByPlayerId.Remove(safePlayerId);
             dict_remoteLastDedicatedStateTimeByPlayerId.Remove(safePlayerId);
             dict_remoteNamesByPlayerId.Remove(safePlayerId);
+            ClearRemoteAvatarCacheForPlayer(safePlayerId);
             dict_pendingDedicatedLeftTimeByPlayerId.Remove(safePlayerId);
             dict_pendingDedicatedLeftReasonByPlayerId.Remove(safePlayerId);
             set_remoteJoinedUiShownByPlayerId.Remove(safePlayerId);
@@ -2027,12 +2422,13 @@ namespace Network_A.DedicatedGameServer.Client
         {
             string realtimeUserName = ResolveRealtimeUserName();
             if (!string.IsNullOrWhiteSpace(realtimeUserName)) return realtimeUserName.Trim();
-
-            if (wsClient != null && !string.IsNullOrWhiteSpace(wsClient.UserName))
+            AuthUserDto authUser = GlobalAuthManager.Instance != null ? GlobalAuthManager.Instance.CurrentUser : null;
+            if (authUser != null && !string.IsNullOrWhiteSpace(authUser.emailOrUsername))
             {
-                return wsClient.UserName.Trim();
+                return authUser.emailOrUsername.Trim();
             }
-
+            if (wsClient != null && !string.IsNullOrWhiteSpace(wsClient.PlayerId)) return wsClient.PlayerId.Trim();
+            if (wsClient != null && !string.IsNullOrWhiteSpace(wsClient.UserId)) return wsClient.UserId.Trim();
             return "You";
         }
 

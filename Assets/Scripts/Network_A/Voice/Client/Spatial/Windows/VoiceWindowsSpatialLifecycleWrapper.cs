@@ -333,9 +333,16 @@ namespace Network_A.Voice.Client.Spatial.Windows
                         remotePlayer.transform,
                         SpatialAnchorName);
 
+                bool anchorCreated = false;
+
                 if (anchor == null)
                 {
-                    continue;
+                    GameObject anchorObject =
+                        new GameObject(SpatialAnchorName);
+
+                    anchor = anchorObject.transform;
+                    anchor.SetParent(remotePlayer.transform, false);
+                    anchorCreated = true;
                 }
 
                 anchor.localPosition = Vector3.zero;

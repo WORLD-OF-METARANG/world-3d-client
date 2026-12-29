@@ -3156,6 +3156,12 @@ MonoBehaviour:
   in_Log_Pass: {fileID: 4291232791601261054}
   tgl_RememberMe: {fileID: 4512329244382317295}
   btn_Log: {fileID: 9205877907753978095}
+  enableDevBypass: 0
+  devPassword: admin
+  devAccessToken: dev-access-token
+  devRefreshToken: dev-refresh-token
+  devUserId: 00000000-0000-4000-8000-000000000001
+  devUserName: dev_player
   minUsernameLength: 7
   minPasswordLength: 7
   loginSceneName: Grpc_Login

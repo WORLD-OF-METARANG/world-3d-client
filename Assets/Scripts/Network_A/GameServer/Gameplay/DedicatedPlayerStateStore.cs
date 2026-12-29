@@ -34,6 +34,16 @@ namespace Network_A.GameServer.Gameplay
         public long LastRejectedSequence { get; private set; } = 0;
 
         //* این تابع آخرین وضعیت حرکتی پلیر احراز شده را ذخیره یا به روز می کند.
+        public bool TryUpdateState(
+            DedicatedPlayerSession session,
+            DedicatedPlayerStateMessageDto message,
+            long serverTimeUnixMs,
+            out DedicatedPlayerStateRecord record)
+        {
+            record = UpdateState(session, message, serverTimeUnixMs);
+            return string.IsNullOrEmpty(LastStateRejectReason);
+        }
+
         public DedicatedPlayerStateRecord UpdateState(
             DedicatedPlayerSession session,
             DedicatedPlayerStateMessageDto message,
@@ -53,10 +63,10 @@ namespace Network_A.GameServer.Gameplay
                 return null;
             }
 
+            DedicatedPlayerStateRecord oldRecord = null;
+
             lock (syncLock)
             {
-                DedicatedPlayerStateRecord oldRecord = null;
-
                 if (!string.IsNullOrWhiteSpace(session.connectionId))
                 {
                     dict_stateByConnectionId.TryGetValue(session.connectionId, out oldRecord);
@@ -74,6 +84,19 @@ namespace Network_A.GameServer.Gameplay
                     return oldRecord;
                 }
             }
+
+            // Issue #23: movement-only updates (null/empty avatar fields) must not
+            // erase the avatar selection stored by an earlier update. A non-empty
+            // avatar field always wins; otherwise keep the previous record value
+            // or fall back to an empty string for the very first update.
+            string incomingAvatarId = SafeTrim(message.avatarId);
+            string incomingAvatarRev = SafeTrim(message.avatarRev);
+            string resolvedAvatarId = !string.IsNullOrEmpty(incomingAvatarId)
+                ? incomingAvatarId
+                : (oldRecord != null ? SafeTrim(oldRecord.avatarId) : string.Empty);
+            string resolvedAvatarRev = !string.IsNullOrEmpty(incomingAvatarRev)
+                ? incomingAvatarRev
+                : (oldRecord != null ? SafeTrim(oldRecord.avatarRev) : string.Empty);
 
             DedicatedPlayerStateRecord record = new DedicatedPlayerStateRecord
             {
@@ -100,7 +123,10 @@ namespace Network_A.GameServer.Gameplay
 
                 vx = message.vx,
                 vy = message.vy,
-                vz = message.vz
+                vz = message.vz,
+
+                avatarId = resolvedAvatarId,
+                avatarRev = resolvedAvatarRev
             };
 
             lock (syncLock)
@@ -147,7 +173,6 @@ namespace Network_A.GameServer.Gameplay
             if (string.IsNullOrWhiteSpace(safeConnectionId)) return false;
 
             DedicatedPlayerStateRecord removed = null;
-            bool skipRemoveEventForReconnect = string.Equals(safeReason, "duplicate_user_replaced", StringComparison.Ordinal);
 
             lock (syncLock)
             {
@@ -158,28 +183,18 @@ namespace Network_A.GameServer.Gameplay
 
                 dict_stateByConnectionId.Remove(safeConnectionId);
 
+                // Always clear the user/room keyed record too. Keeping a removed
+                // record in dict_stateByUserId (including duplicate_user_replaced)
+                // leaves a high-sequence orphan that rejects every future state
+                // from a replacement connection as stale_or_duplicate_sequence.
                 string safeUserId = SafeTrim(removed.userId);
                 string roomUserKey = BuildRoomUserKey(removed.roomId, removed.userId);
-                if (!string.IsNullOrWhiteSpace(safeUserId))
+                if (!string.IsNullOrWhiteSpace(safeUserId) &&
+                    dict_stateByUserId.TryGetValue(roomUserKey, out DedicatedPlayerStateRecord mappedRecord) &&
+                    mappedRecord == removed)
                 {
-                    if (skipRemoveEventForReconnect)
-                    {
-                        dict_stateByUserId[roomUserKey] = removed;
-                    }
-                    else if (dict_stateByUserId.TryGetValue(roomUserKey, out DedicatedPlayerStateRecord mappedRecord) && mappedRecord == removed)
-                    {
-                        dict_stateByUserId.Remove(roomUserKey);
-                    }
+                    dict_stateByUserId.Remove(roomUserKey);
                 }
-            }
-
-            if (skipRemoveEventForReconnect)
-            {
-                Debug.Log("[DedicatedPlayerStateStore] State remove skipped for reconnect rebind | userId=" +
-                          SafeTrim(removed.userId) + " | connectionId=" + safeConnectionId +
-                          " | reason=" + safeReason + " | event=NO | count=" + StateCount);
-
-                return true;
             }
 
             PlayerStateRemoved?.Invoke(removed, safeReason);
@@ -474,6 +489,9 @@ namespace Network_A.GameServer.Gameplay
         public float vx;
         public float vy;
         public float vz;
+
+        public string avatarId;
+        public string avatarRev;
 
         public Vector3 Position
         {

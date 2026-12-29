@@ -9,6 +9,7 @@ namespace Network_A.Voice.Client.Codec.Adaptation
         private const string Argument = "--vme2-phase12-adaptation-test";
         private const string NativeArgument = "--vme2-phase12-adaptation-native-test";
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
         private static void Run()
         {
@@ -87,8 +88,11 @@ namespace Network_A.Voice.Client.Codec.Adaptation
                     " | changesProductionVoice=False");
             }
         }
+#endif
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
+#endif
         private static void RunNative()
         {
             if (!HasArgument(NativeArgument)) return;

@@ -2316,7 +2316,7 @@ MonoBehaviour:
   world3DRoot: {fileID: 1065767547}
   playersRoot: {fileID: 366912216}
   localPlayerSpawnPoint: {fileID: 1355924309}
-  localPlayerPrefab: {fileID: 1539947945379524784, guid: 3f0450f30e4a66a49adc8e5a824cac47, type: 3}
+  localPlayerPrefab: {fileID: 1539947945379524784, guid: bf5ec92092eea254fbe6801e90cf9bf8, type: 3}
   remotePlayerPrefab: {fileID: 5732834497862297417, guid: 0fec470ee8e01be4aa7fe87af2801ba0, type: 3}
   thirdPersonCamera: {fileID: 330585545}
   parentCameraToLocalPlayer: 1
@@ -2567,7 +2567,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: be98d60709c9d324c880b9bf5cd144e5, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::Network_A.DedicatedGameServer.Client.DedicatedGameTicketClient
-  controlBaseUrl: https://dev-world-3d.metarang.com
+  controlBaseUrl: http://localhost:8080
   roomId: room_vps_test_001
   roomName: 
   roomMaxPlayers: 50

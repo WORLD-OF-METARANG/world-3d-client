@@ -194,6 +194,12 @@ namespace Network_A.Voice.RecordingSpatial.Dedicated
                     return;
                 }
 
+                if (config.blockExternalControlPlaneRequestsForLocalTest)
+                {
+                    RegisterRetry("local_test_external_http_blocked");
+                    return;
+                }
+
                 string serverId = Safe(config.serverId);
                 string baseUrl = Safe(config.controlBaseUrl).TrimEnd('/');
                 string url = BuildSpatialTimelineUrl(baseUrl);

@@ -40,7 +40,33 @@ namespace Meta.Tools
         {
             _miniMap = FindObjectOfType<Meta_MiniMap>();
             _dayNight = FindObjectOfType<Meta_DayNightCycle>();
-            _cameraForce = FindObjectOfType<CameraForceRenderByIndex>();
+            _cameraForce = FindBestCameraForce();
+        }
+
+        /// <summary>
+        /// Prefers the tool-created helper rig, then any other non-player camera. A
+        /// CameraForceRenderByIndex on the avatar/player MainCamera is never selected by tests.
+        /// </summary>
+        private static CameraForceRenderByIndex FindBestCameraForce()
+        {
+            CameraForceRenderByIndex fallback = null;
+
+            foreach (var force in FindObjectsByType<CameraForceRenderByIndex>(
+                         FindObjectsInactive.Include, FindObjectsSortMode.None))
+            {
+                if (force == null) continue;
+
+                var cam = force.GetComponent<Camera>();
+                if (cam == null || cam.CompareTag("MainCamera")) continue;
+
+                if (force.transform.root.name == "Meta_CameraForce_Rig")
+                    return force;
+
+                if (fallback == null)
+                    fallback = force;
+            }
+
+            return fallback;
         }
 
         private void WireButtons()
@@ -291,58 +317,98 @@ namespace Meta.Tools
 
         private void RunCameraForceTests()
         {
-            // C1 - Index 0
+            // C1 - Index 0 applies to the helper camera.
             try
             {
+                _cameraForce.enabled = true;
                 _cameraForce.RendererIndex = 0;
-                var validate = _cameraForce.GetType().GetMethod("ValidateRendererIndex", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
-                if (validate != null) validate.Invoke(_cameraForce, null);
-                else _cameraForce.ValidateRendererIndex();
-                Add("CameraForce.C1", "PASS", "RendererIndex=0 validated without exception");
+                _cameraForce.ValidateRendererIndex();
+
+                int count = _cameraForce.AvailableRendererCount;
+                bool ok = count > 0 && _cameraForce.IsApplied && _cameraForce.CurrentRendererIndex == 0;
+                Add("CameraForce.C1", ok ? "PASS" : "FAIL",
+                    ok
+                        ? $"Index 0 applied (renderers={count})"
+                        : $"Index 0 not applied (renderers={count}, current={_cameraForce.CurrentRendererIndex})");
             }
             catch (Exception e)
             {
                 Add("CameraForce.C1", "FAIL", "Index 0 threw: " + e.Message);
             }
 
-            // C2 - Invalid 99
+            // C2 - Invalid 99 clamps to the valid range and still applies.
             try
             {
                 _cameraForce.RendererIndex = 99;
-                var validate = _cameraForce.GetType().GetMethod("ValidateRendererIndex", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
-                if (validate != null) validate.Invoke(_cameraForce, null);
-                else _cameraForce.ValidateRendererIndex();
+                _cameraForce.ValidateRendererIndex();
 
+                int count = _cameraForce.AvailableRendererCount;
                 int clamped = _cameraForce.RendererIndex;
-                bool ok = clamped >= 0 && clamped <= 99; // valid range check
+                bool ok = count > 0 && clamped >= 0 && clamped < count &&
+                          _cameraForce.CurrentRendererIndex == clamped;
                 Add("CameraForce.C2", ok ? "PASS" : "FAIL",
-                    ok ? $"RendererIndex=99 clamped to {clamped} (no crash)" : $"RendererIndex=99 not clamped ({clamped})");
+                    ok
+                        ? $"RendererIndex=99 clamped to {clamped} and applied (renderers={count})"
+                        : $"RendererIndex=99 not clamped correctly (target={clamped}, current={_cameraForce.CurrentRendererIndex})");
             }
             catch (Exception e)
             {
                 Add("CameraForce.C2", "FAIL", "Invalid 99 threw: " + e.Message);
             }
 
-            // C3 - Missing URP data path (bare camera)
+            // C3 - Disable restores the camera's original renderer; re-enable forces again.
             try
             {
-                var cam = _cameraForce.GetComponent<Camera>();
-                if (cam != null)
-                {
-                    var urpData = cam.GetComponent<UnityEngine.Rendering.Universal.UniversalAdditionalCameraData>();
-                    if (urpData == null)
-                    {
-                        // Simulate missing URP data by calling validate
-                        var validate = _cameraForce.GetType().GetMethod("ValidateRendererIndex", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
-                        if (validate != null) validate.Invoke(_cameraForce, null);
-                        else _cameraForce.ValidateRendererIndex();
-                    }
-                }
-                Add("CameraForce.C3", "PASS", "Validate does not crash on bare camera (URP data auto-added)");
+                _cameraForce.RendererIndex = 0;
+                _cameraForce.ValidateRendererIndex();
+
+                int original = _cameraForce.OriginalRendererIndex;
+                _cameraForce.enabled = false;
+                bool restored = !_cameraForce.IsApplied && _cameraForce.CurrentRendererIndex == original;
+
+                _cameraForce.enabled = true;
+                bool reapplied = _cameraForce.IsApplied && _cameraForce.CurrentRendererIndex == 0;
+
+                Add("CameraForce.C3", restored && reapplied ? "PASS" : "FAIL",
+                    restored && reapplied
+                        ? $"Disable restored renderer {original}; re-enable applied 0"
+                        : $"restore={restored} (current={_cameraForce.CurrentRendererIndex}, original={original}), reapply={reapplied}");
             }
             catch (Exception e)
             {
-                Add("CameraForce.C3", "FAIL", "Bare camera path threw: " + e.Message);
+                Add("CameraForce.C3", "FAIL", "Enable/disable restore threw: " + e.Message);
+            }
+
+            // C4 - The target camera is a safe helper: Untagged, no AudioListener.
+            try
+            {
+                var cam = _cameraForce.GetComponent<Camera>();
+                bool untagged = cam != null && !cam.CompareTag("MainCamera");
+                int listeners = cam != null ? cam.GetComponents<AudioListener>().Length : -1;
+                bool ok = untagged && listeners == 0;
+                Add("CameraForce.C4", ok ? "PASS" : "FAIL",
+                    ok
+                        ? $"'{cam.name}' is Untagged with no AudioListener"
+                        : $"camera={(cam != null ? cam.name : "missing")}, untagged={untagged}, listeners={listeners}");
+            }
+            catch (Exception e)
+            {
+                Add("CameraForce.C4", "FAIL", "Helper camera safety check threw: " + e.Message);
+            }
+
+            // C5 - The avatar/player MainCamera still owns the view.
+            try
+            {
+                var main = Camera.main;
+                bool ok = main != null && main.CompareTag("MainCamera") && main.isActiveAndEnabled;
+                Add("CameraForce.C5", ok ? "PASS" : "FAIL",
+                    ok
+                        ? $"MainCamera '{main.name}' is active and enabled"
+                        : "MainCamera is missing, disabled, or no longer tagged MainCamera");
+            }
+            catch (Exception e)
+            {
+                Add("CameraForce.C5", "FAIL", "MainCamera check threw: " + e.Message);
             }
 
             FinishRun();

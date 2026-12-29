@@ -69,7 +69,9 @@ namespace Network_A.GameServer.Tools
             FindMetaverseComponents();
             BindMetaverseBridges();
             BindReferences();
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
             BindMirrorLikeSmokeController();
+#endif
             PrintStatus();
             autoFixApplied = true;
         }

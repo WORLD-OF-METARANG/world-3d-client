@@ -119,6 +119,37 @@ NavMeshSettings:
     debug:
       m_Flags: 0
   m_NavMeshData: {fileID: 0}
+--- !u!1 &12513347
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  serializedVersion: 6
+  m_Component:
+  - component: {fileID: 12513348}
+  m_Layer: 0
+  m_Name: Network_A_FileLogger
+  m_TagString: Untagged
+  m_Icon: {fileID: 0}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 1
+--- !u!4 &12513348
+Transform:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 12513347}
+  serializedVersion: 2
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
 --- !u!1 &330585543
 GameObject:
   m_ObjectHideFlags: 0
@@ -550,17 +581,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 175fe37d4c53bf24084f7d4985bb6074, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ExitGameButton
-  persistentRoot: {fileID: 960598356}
-  persistAcrossScenes: 1
-  destroyDuplicateRoot: 1
-  exitButton: {fileID: 733528771}
-  disableExitButtonAfterClick: 1
-  dedicatedGameServerBinder: {fileID: 0}
-  autoFindDedicatedGameServerBinder: 1
-  gracefulExitTimeoutMs: 5000
-  destroyRuntimeNetworkManagersBeforeQuit: 1
   forceKillWindowsBuild: 1
-  forceKillFallbackDelayMs: 2000
 --- !u!114 &960598358
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -715,6 +736,37 @@ Transform:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1113099713}
+  serializedVersion: 2
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!1 &1396022982
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  serializedVersion: 6
+  m_Component:
+  - component: {fileID: 1396022983}
+  m_Layer: 0
+  m_Name: Network_A_FileLogger
+  m_TagString: Untagged
+  m_Icon: {fileID: 0}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 1
+--- !u!4 &1396022983
+Transform:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1396022982}
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
   m_LocalPosition: {x: 0, y: 0, z: 0}
@@ -882,7 +934,7 @@ GameObject:
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 1
+  m_IsActive: 0
 --- !u!224 &1897293881
 RectTransform:
   m_ObjectHideFlags: 0
@@ -1102,6 +1154,10 @@ PrefabInstance:
       propertyPath: m_LocalEulerAnglesHint.z
       value: 0
       objectReference: {fileID: 0}
+    - target: {fileID: 8562718032571364146, guid: d255b32330bb7b7429b09711f4a88ca6, type: 3}
+      propertyPath: serverEnvironment
+      value: 1
+      objectReference: {fileID: 0}
     - target: {fileID: 8637626485439944999, guid: d255b32330bb7b7429b09711f4a88ca6, type: 3}
       propertyPath: m_Name
       value: Server_Config_Bootstrap
@@ -1242,6 +1298,30 @@ PrefabInstance:
       objectReference: {fileID: 0}
     - target: {fileID: 479180339803873080, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
       propertyPath: m_AnchoredPosition.y
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 1729916948869132534, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
+      propertyPath: bypassGrpcAuth
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 1729916948869132534, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
+      propertyPath: bypassRealtime
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 1729916948869132534, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
+      propertyPath: bypassDedicated
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 1729916948869132534, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
+      propertyPath: enableDevBypass
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 1729916948869132534, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
+      propertyPath: bypassGrpcHealth
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 1729916948869132534, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
+      propertyPath: bypassHttpHealthBlock
       value: 0
       objectReference: {fileID: 0}
     - target: {fileID: 3046461855563376390, guid: 55d9a82a5323d51489a9b41592641fe7, type: 3}
@@ -1425,3 +1505,5 @@ SceneRoots:
   - {fileID: 4075551616030703614}
   - {fileID: 4741619275217016205}
   - {fileID: 960598361}
+  - {fileID: 1396022983}
+  - {fileID: 12513348}

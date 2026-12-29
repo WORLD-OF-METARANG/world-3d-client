@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace Network_A.Voice.Client.Audio
 {
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+#if (UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN) && (UNITY_EDITOR || DEVELOPMENT_BUILD)
     internal sealed class VoiceAudioFormatAdapterProbe : MonoBehaviour
     {
         private const string ProbeArgument = "--vme2-phase3-adapter-test";

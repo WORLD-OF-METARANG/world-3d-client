@@ -72,10 +72,16 @@ namespace Meta
         /// <summary>Preferred contract shape: <c>environments/{environmentId}/daynight.json</c>.</summary>
         public const string RelativeTemplate = "environments/{0}/daynight.json";
 
+        /// <summary>Matches <c>MAX_ID_LENGTH</c> in the bundled Node service.</summary>
+        public const int MaxSegmentLength = 128;
+
         /// <summary>
         /// Replaces characters that are unsafe in a URL path segment, a file name or a PlayerPrefs
         /// key. Same rule as <c>MiniMapCitizenPath.Sanitize</c>: letters, digits, '-', '_' and '.'
-        /// survive; everything else becomes '_'.
+        /// survive; everything else becomes '_'. The result is then held to the same rejection
+        /// rules as the Node service: empty, hidden (leading '.'), traversal-shaped ('..') and
+        /// overlong ids return an empty string instead of a path that could escape
+        /// <c>environments/</c>.
         /// </summary>
         public static string Sanitize(string segment)
         {
@@ -88,13 +94,21 @@ namespace Meta
                             (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
                 sb.Append(safe ? c : '_');
             }
-            return sb.ToString();
+
+            string sanitized = sb.ToString();
+            if (sanitized.Length == 0 || sanitized.Length > MaxSegmentLength) return string.Empty;
+            if (sanitized == "." || sanitized == "..") return string.Empty;
+            if (sanitized.Contains("..")) return string.Empty;      // ../etc, a/../../b
+            if (sanitized[0] == '.') return string.Empty;           // .git, hidden files
+
+            return sanitized;
         }
 
         /// <summary>The store-relative path, e.g. <c>environments/lobby_1/daynight.json</c>.</summary>
         public static string BuildRelativePath(string environmentId)
         {
             string env = Sanitize(string.IsNullOrEmpty(environmentId) ? DefaultEnvironmentId : environmentId);
+            if (string.IsNullOrEmpty(env)) env = DefaultEnvironmentId;   // never emit a traversal path
             return string.Format(RelativeTemplate, env);
         }
     }

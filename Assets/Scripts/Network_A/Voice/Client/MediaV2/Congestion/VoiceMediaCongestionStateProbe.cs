@@ -7,6 +7,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
     {
         private const string Argument = "--vme2-phase12-state-test";
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
         private static void Run()
         {
@@ -98,6 +99,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
                     " | changesProductionVoice=False");
             }
         }
+#endif
 
         private static VoiceMediaCongestionObservation Observe(
             VoiceMediaCongestionStateMachine machine,

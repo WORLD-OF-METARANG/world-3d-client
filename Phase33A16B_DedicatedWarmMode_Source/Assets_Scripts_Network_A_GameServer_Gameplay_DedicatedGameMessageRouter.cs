@@ -1332,6 +1332,11 @@ namespace Network_A.GameServer.Gameplay
         public float vx;
         public float vy;
         public float vz;
+
+        // --- BEGIN Issue23 / SkinAvatar_Net (NEW) ---
+        public string avatarCode = string.Empty;
+        public string avatarRev = string.Empty;
+        // --- END Issue23 / SkinAvatar_Net (NEW) ---
     }
 
     [Serializable]
@@ -1363,6 +1368,11 @@ namespace Network_A.GameServer.Gameplay
         public float vy;
         public float vz;
 
+        // --- BEGIN Issue23 / SkinAvatar_Net (NEW) ---
+        public string avatarCode = string.Empty;
+        public string avatarRev = string.Empty;
+        // --- END Issue23 / SkinAvatar_Net (NEW) ---
+
         //* این تابع پیام قابل پخش player_state را از رکورد ذخیره شده می سازد.
         public static DedicatedPlayerStateBroadcastDto FromRecord(DedicatedPlayerStateRecord record)
         {
@@ -1392,7 +1402,12 @@ namespace Network_A.GameServer.Gameplay
 
                 vx = record.vx,
                 vy = record.vy,
-                vz = record.vz
+                vz = record.vz,
+
+                // --- BEGIN Issue23 / SkinAvatar_Net (NEW) ---
+                avatarCode = record.avatarCode,
+                avatarRev = record.avatarRev
+                // --- END Issue23 / SkinAvatar_Net (NEW) ---
             };
         }
     }

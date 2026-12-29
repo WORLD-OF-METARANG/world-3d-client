@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Threading.Tasks;
 using Network_A.GameServer.Players;
@@ -12,7 +13,6 @@ namespace Network_A.GameServer.Gameplay
 {
     public class DedicatedGameMessageRouter : MonoBehaviour
     {
-        private const string PlayerVisibilityMessageType = "player_visibility";
         [Header("References")]
         [SerializeField] private DedicatedWebSocketServer webSocketServer;
         [SerializeField] private DedicatedPlayerRegistry playerRegistry;
@@ -39,7 +39,12 @@ namespace Network_A.GameServer.Gameplay
         [Header("Debug")]
         [SerializeField] private bool logMessageFormat = true;
 
+        [Header("Bridge Discovery")]
+        [SerializeField] private float bridgeDiscoveryIntervalSeconds = 1.5f;
+
         private FieldInfo connectionsField;
+        private static readonly bool validationServerTrace =
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("METAVERSE_VALIDATION_SERVER_TRACE"));
         private bool eventsSubscribed;
         private MetaverseSpawnNetworkBridge subscribedSpawnNetworkBridge;
         private MetaverseNetworkRpcBridge subscribedRpcNetworkBridge;
@@ -47,56 +52,58 @@ namespace Network_A.GameServer.Gameplay
         private MetaverseNetworkOwnershipBridge subscribedOwnershipBridge;
         private bool attemptedSpawnBridgeAutoInstall;
         private bool loggedSpawnBridgeSubscription;
+        private float nextBridgeDiscoveryTimeUnscaled;
+        private bool bridgeDiscoveryForced = true;
+        private int bridgeDiscoveryAttemptCount;
+        private int bridgeGlobalFindOperationCount;
+        private int bridgeDiscoverySuccessCount;
+        private int bridgeDiscoveryFailureCount;
+        private float lastBridgeDiscoveryAttemptTimeUnscaled = -1f;
+        private float lastBridgeDiscoveryIntervalSeconds;
         private readonly ConcurrentDictionary<string, long> dict_lastStateSequenceByConnectionId =
             new ConcurrentDictionary<string, long>();
 
-        private readonly ConcurrentDictionary<string, bool> dict_browserHiddenByRoomPlayerKey =
-            new ConcurrentDictionary<string, bool>();
+        public int BridgeDiscoveryAttemptCount => bridgeDiscoveryAttemptCount;
+        public int BridgeGlobalFindOperationCount => bridgeGlobalFindOperationCount;
+        public int BridgeDiscoverySuccessCount => bridgeDiscoverySuccessCount;
+        public int BridgeDiscoveryFailureCount => bridgeDiscoveryFailureCount;
+        public float LastBridgeDiscoveryIntervalSeconds => lastBridgeDiscoveryIntervalSeconds;
+        public bool HasMissingBridgeReferences => AreBridgeReferencesMissing();
 
-        //* این تابع رفرنس های لازم را هنگام شروع آبجکت پیدا می کند.
         private void Awake()
         {
             EnsureReferences();
+            TryDiscoverBridges(force: true);
         }
 
-        //* این تابع هنگام فعال شدن آبجکت، پیام های وب سوکت و رویدادهای پلیر را گوش می دهد.
         private void OnEnable()
         {
             EnsureReferences();
             Subscribe();
+            TryDiscoverBridges(force: true);
         }
 
-        //* این تابع اگر بریج اسپاون بعداً ساخته شد، اتصال رویداد آن را کامل می کند.
         private void Update()
         {
             if (!eventsSubscribed) return;
-            if (spawnNetworkBridge == null || subscribedSpawnNetworkBridge != spawnNetworkBridge ||
-                rpcNetworkBridge == null || subscribedRpcNetworkBridge != rpcNetworkBridge ||
-                stateSyncBridge == null || subscribedStateSyncBridge != stateSyncBridge ||
-                ownershipBridge == null || subscribedOwnershipBridge != ownershipBridge ||
-                playerMovementBridge == null)
-            {
-                EnsureReferences();
-                EnsureSpawnBridgeSubscription();
-                EnsureRpcBridgeSubscription();
-                EnsureStateSyncBridgeSubscription();
-                EnsureOwnershipBridgeSubscription();
-            }
+            if (!NeedsBridgeDiscovery()) return;
+            if (!bridgeDiscoveryForced && Time.unscaledTime < nextBridgeDiscoveryTimeUnscaled) return;
+
+            TryDiscoverBridges(force: bridgeDiscoveryForced);
         }
 
-        //* این تابع هنگام غیرفعال شدن آبجکت، رویدادها را پاک می کند.
         private void OnDisable()
         {
             Unsubscribe();
         }
 
-        //* این تابع از اینسپکتور برای اتصال دستی رفرنس ها و رویدادها استفاده می شود.
         [ContextMenu("Rebind Gameplay Router")]
         public void Rebind()
         {
             Unsubscribe();
             EnsureReferences();
             Subscribe();
+            TryDiscoverBridges(force: true);
 
             Debug.Log("[DedicatedGameMessageRouter] Rebound | webSocketServer=" + BoolText(webSocketServer != null) +
                       " | playerRegistry=" + BoolText(playerRegistry != null) +
@@ -108,7 +115,6 @@ namespace Network_A.GameServer.Gameplay
                       " | playerMovementBridge=" + PlayerMovementBridgeStatusText());
         }
 
-        //* این تابع رفرنس های وب سوکت سرور، رجیستری و استور وضعیت را پیدا می کند.
         private void EnsureReferences()
         {
             if (webSocketServer == null)
@@ -129,22 +135,6 @@ namespace Network_A.GameServer.Gameplay
                 if (playerStateStore == null) playerStateStore = GetComponentInChildren<DedicatedPlayerStateStore>(true);
             }
 
-            FindSpawnNetworkBridge();
-            FindRpcNetworkBridge();
-            FindStateSyncBridge();
-            FindOwnershipBridge();
-            FindPlayerMovementBridge();
-
-            if (spawnNetworkBridge == null || rpcNetworkBridge == null || stateSyncBridge == null || ownershipBridge == null || playerMovementBridge == null)
-            {
-                TryAutoInstallSpawnBridgeFromRuntimeConfig();
-                FindSpawnNetworkBridge();
-                FindRpcNetworkBridge();
-                FindStateSyncBridge();
-                FindOwnershipBridge();
-                FindPlayerMovementBridge();
-            }
-
             if (connectionsField == null)
             {
                 connectionsField = typeof(DedicatedWebSocketServer).GetField(
@@ -153,7 +143,88 @@ namespace Network_A.GameServer.Gameplay
             }
         }
 
-        //* این تابع رویدادهای لازم را گوش می دهد.
+        private bool AreBridgeReferencesMissing()
+        {
+            return spawnNetworkBridge == null ||
+                   rpcNetworkBridge == null ||
+                   stateSyncBridge == null ||
+                   ownershipBridge == null ||
+                   playerMovementBridge == null;
+        }
+
+        private bool NeedsBridgeDiscovery()
+        {
+            if (AreBridgeReferencesMissing()) return true;
+
+            return (spawnNetworkBridge != null && subscribedSpawnNetworkBridge != spawnNetworkBridge) ||
+                   (rpcNetworkBridge != null && subscribedRpcNetworkBridge != rpcNetworkBridge) ||
+                   (stateSyncBridge != null && subscribedStateSyncBridge != stateSyncBridge) ||
+                   (ownershipBridge != null && subscribedOwnershipBridge != ownershipBridge);
+        }
+
+        private void TryDiscoverBridges(bool force)
+        {
+            if (!force && !NeedsBridgeDiscovery()) return;
+            if (!force && Time.unscaledTime < nextBridgeDiscoveryTimeUnscaled) return;
+
+            float now = Time.unscaledTime;
+            if (lastBridgeDiscoveryAttemptTimeUnscaled >= 0f)
+            {
+                lastBridgeDiscoveryIntervalSeconds = now - lastBridgeDiscoveryAttemptTimeUnscaled;
+            }
+
+            lastBridgeDiscoveryAttemptTimeUnscaled = now;
+            bridgeDiscoveryAttemptCount++;
+            bridgeDiscoveryForced = false;
+
+            bool missingBefore = AreBridgeReferencesMissing();
+
+            DiscoverBridgeReferences();
+
+            bool missingAfter = AreBridgeReferencesMissing();
+            if (!missingAfter)
+            {
+                bridgeDiscoverySuccessCount++;
+            }
+            else
+            {
+                bridgeDiscoveryFailureCount++;
+                float interval = bridgeDiscoveryIntervalSeconds;
+                if (interval < 0.1f) interval = 0.1f;
+                nextBridgeDiscoveryTimeUnscaled = now + interval;
+            }
+
+            if (missingBefore || !missingAfter || force)
+            {
+                EnsureSpawnBridgeSubscription();
+                EnsureRpcBridgeSubscription();
+                EnsureStateSyncBridgeSubscription();
+                EnsureOwnershipBridgeSubscription();
+            }
+        }
+
+        private void DiscoverBridgeReferences()
+        {
+            FindSpawnNetworkBridge();
+            FindRpcNetworkBridge();
+            FindStateSyncBridge();
+            FindOwnershipBridge();
+            FindPlayerMovementBridge();
+
+            if (AreBridgeReferencesMissing())
+            {
+                TryAutoInstallSpawnBridgeFromRuntimeConfig();
+                if (AreBridgeReferencesMissing())
+                {
+                    FindSpawnNetworkBridge();
+                    FindRpcNetworkBridge();
+                    FindStateSyncBridge();
+                    FindOwnershipBridge();
+                    FindPlayerMovementBridge();
+                }
+            }
+        }
+
         private void Subscribe()
         {
             if (eventsSubscribed) return;
@@ -265,11 +336,15 @@ namespace Network_A.GameServer.Gameplay
 
             spawnNetworkBridge = GetComponent<MetaverseSpawnNetworkBridge>();
             if (spawnNetworkBridge == null) spawnNetworkBridge = GetComponentInChildren<MetaverseSpawnNetworkBridge>(true);
+            if (spawnNetworkBridge == null)
+            {
+                bridgeGlobalFindOperationCount++;
 #if UNITY_2023_1_OR_NEWER
-            if (spawnNetworkBridge == null) spawnNetworkBridge = FindFirstObjectByType<MetaverseSpawnNetworkBridge>();
+                spawnNetworkBridge = FindFirstObjectByType<MetaverseSpawnNetworkBridge>();
 #else
-            if (spawnNetworkBridge == null) spawnNetworkBridge = FindObjectOfType<MetaverseSpawnNetworkBridge>();
+                spawnNetworkBridge = FindObjectOfType<MetaverseSpawnNetworkBridge>();
 #endif
+            }
         }
 
         //* این تابع بریج کامند و آر پی سی را در صحنه پیدا می کند.
@@ -279,11 +354,15 @@ namespace Network_A.GameServer.Gameplay
 
             rpcNetworkBridge = GetComponent<MetaverseNetworkRpcBridge>();
             if (rpcNetworkBridge == null) rpcNetworkBridge = GetComponentInChildren<MetaverseNetworkRpcBridge>(true);
+            if (rpcNetworkBridge == null)
+            {
+                bridgeGlobalFindOperationCount++;
 #if UNITY_2023_1_OR_NEWER
-            if (rpcNetworkBridge == null) rpcNetworkBridge = FindFirstObjectByType<MetaverseNetworkRpcBridge>();
+                rpcNetworkBridge = FindFirstObjectByType<MetaverseNetworkRpcBridge>();
 #else
-            if (rpcNetworkBridge == null) rpcNetworkBridge = FindObjectOfType<MetaverseNetworkRpcBridge>();
+                rpcNetworkBridge = FindObjectOfType<MetaverseNetworkRpcBridge>();
 #endif
+            }
         }
 
         //* این تابع بریج سینک استیت را در صحنه پیدا می کند.
@@ -293,11 +372,15 @@ namespace Network_A.GameServer.Gameplay
 
             stateSyncBridge = GetComponent<MetaverseNetworkStateSyncBridge>();
             if (stateSyncBridge == null) stateSyncBridge = GetComponentInChildren<MetaverseNetworkStateSyncBridge>(true);
+            if (stateSyncBridge == null)
+            {
+                bridgeGlobalFindOperationCount++;
 #if UNITY_2023_1_OR_NEWER
-            if (stateSyncBridge == null) stateSyncBridge = FindFirstObjectByType<MetaverseNetworkStateSyncBridge>();
+                stateSyncBridge = FindFirstObjectByType<MetaverseNetworkStateSyncBridge>();
 #else
-            if (stateSyncBridge == null) stateSyncBridge = FindObjectOfType<MetaverseNetworkStateSyncBridge>();
+                stateSyncBridge = FindObjectOfType<MetaverseNetworkStateSyncBridge>();
 #endif
+            }
         }
 
         //* این تابع بریج مالکیت را در صحنه پیدا می کند.
@@ -307,11 +390,15 @@ namespace Network_A.GameServer.Gameplay
 
             ownershipBridge = GetComponent<MetaverseNetworkOwnershipBridge>();
             if (ownershipBridge == null) ownershipBridge = GetComponentInChildren<MetaverseNetworkOwnershipBridge>(true);
+            if (ownershipBridge == null)
+            {
+                bridgeGlobalFindOperationCount++;
 #if UNITY_2023_1_OR_NEWER
-            if (ownershipBridge == null) ownershipBridge = FindFirstObjectByType<MetaverseNetworkOwnershipBridge>();
+                ownershipBridge = FindFirstObjectByType<MetaverseNetworkOwnershipBridge>();
 #else
-            if (ownershipBridge == null) ownershipBridge = FindObjectOfType<MetaverseNetworkOwnershipBridge>();
+                ownershipBridge = FindObjectOfType<MetaverseNetworkOwnershipBridge>();
 #endif
+            }
         }
 
         //* این تابع بریج حرکت پلیر را در صحنه پیدا می کند.
@@ -321,11 +408,15 @@ namespace Network_A.GameServer.Gameplay
 
             playerMovementBridge = GetComponent<MetaverseNetworkPlayerMovementBridge>();
             if (playerMovementBridge == null) playerMovementBridge = GetComponentInChildren<MetaverseNetworkPlayerMovementBridge>(true);
+            if (playerMovementBridge == null)
+            {
+                bridgeGlobalFindOperationCount++;
 #if UNITY_2023_1_OR_NEWER
-            if (playerMovementBridge == null) playerMovementBridge = FindFirstObjectByType<MetaverseNetworkPlayerMovementBridge>();
+                playerMovementBridge = FindFirstObjectByType<MetaverseNetworkPlayerMovementBridge>();
 #else
-            if (playerMovementBridge == null) playerMovementBridge = FindObjectOfType<MetaverseNetworkPlayerMovementBridge>();
+                playerMovementBridge = FindObjectOfType<MetaverseNetworkPlayerMovementBridge>();
 #endif
+            }
         }
 
         //* این تابع اگر بریج اسپاون هنوز ساخته نشده باشد، نصب اسپاون سیستم را زودتر اجرا می کند.
@@ -448,12 +539,6 @@ namespace Network_A.GameServer.Gameplay
 
             if (!isAuthenticated)
             {
-                return;
-            }
-
-            if (IsPlayerVisibilityMessage(text, messageType))
-            {
-                await HandlePlayerVisibilityAsync(connection, text, messageFormat, messageRoute);
                 return;
             }
 
@@ -596,115 +681,6 @@ namespace Network_A.GameServer.Gameplay
             }
         }
 
-        //* این تابع پیام player_visibility را با هویت سشن معتبر می کند و برای مشاهده کننده های روم می فرستد.
-        private async Task HandlePlayerVisibilityAsync(
-            DedicatedWebSocketConnection connection,
-            string text,
-            string messageFormat,
-            string messageRoute)
-        {
-            DedicatedPlayerSession session =
-                playerRegistry.GetByConnectionId(connection.ConnectionId);
-
-            if (session == null)
-            {
-                await SendErrorAsync(
-                    connection,
-                    "session_missing",
-                    "Authenticated session was not found.");
-                return;
-            }
-
-            DedicatedPlayerVisibilityMessageDto message =
-                ParsePlayerVisibilityMessage(text);
-
-            if (message == null)
-            {
-                await SendErrorAsync(
-                    connection,
-                    "player_visibility_parse_failed",
-                    "Player visibility message could not be parsed.");
-                return;
-            }
-
-            if (!string.IsNullOrWhiteSpace(message.roomId) &&
-                !string.Equals(
-                    message.roomId.Trim(),
-                    session.roomId,
-                    StringComparison.Ordinal))
-            {
-                await SendErrorAsync(
-                    connection,
-                    "room_mismatch",
-                    "Player visibility room does not match authenticated session.");
-                return;
-            }
-
-            string playerId = !string.IsNullOrWhiteSpace(session.playerId)
-                ? session.playerId.Trim()
-                : SafeForLog(session.userId);
-
-            if (string.IsNullOrWhiteSpace(playerId))
-            {
-                await SendErrorAsync(
-                    connection,
-                    "player_id_missing",
-                    "Authenticated player id was not found.");
-                return;
-            }
-
-            string visibilityKey = BuildVisibilityKey(session.roomId, playerId);
-
-            if (message.hidden)
-            {
-                dict_browserHiddenByRoomPlayerKey[visibilityKey] = true;
-            }
-            else
-            {
-                dict_browserHiddenByRoomPlayerKey.TryRemove(visibilityKey, out bool _);
-            }
-
-            long serverTimeUnixMs = NowUnixMs();
-            playerRegistry.TouchConnection(connection.ConnectionId);
-
-            DedicatedPlayerVisibilityBroadcastDto broadcast =
-                DedicatedPlayerVisibilityBroadcastDto.FromSession(
-                    session,
-                    message.hidden,
-                    message.clientTimeUnixMs,
-                    serverTimeUnixMs);
-
-            string broadcastJson = WrapPresenceEnvelope(
-                PlayerVisibilityMessageType,
-                JsonUtility.ToJson(broadcast),
-                session.roomId);
-
-            int sentCount = BroadcastToRoom(
-                session.roomId,
-                broadcastJson,
-                connection.ConnectionId);
-
-            Debug.Log(
-                "[DedicatedGameMessageRouter] Player visibility handled | userId=" +
-                SafeForLog(session.userId) +
-                " | playerId=" +
-                playerId +
-                " | roomId=" +
-                SafeForLog(session.roomId) +
-                " | hidden=" +
-                message.hidden +
-                " | broadcastCount=" +
-                sentCount +
-                " | messageFormat=" +
-                messageFormat +
-                " | route=" +
-                messageRoute +
-                " | outgoingRoute=" +
-                RealtimeChannels.Presence +
-                "/" +
-                PlayerVisibilityMessageType);
-        }
-
         //* این تابع پیام player_state را پردازش، ذخیره و برای بقیه پلیرهای همان روم پخش می کند.
         private async Task HandlePlayerStateAsync(DedicatedWebSocketConnection connection, string text, string messageFormat, string messageRoute)
         {
@@ -747,6 +723,33 @@ namespace Network_A.GameServer.Gameplay
                 return;
             }
 
+            // Issue #23: the store may reject the message (stale/duplicate
+            // sequence). In that case the previous record stays authoritative
+            // and the stale message must NOT be rebroadcast.
+            if (!string.IsNullOrEmpty(playerStateStore.LastStateRejectReason))
+            {
+                string rejectReason = playerStateStore.LastStateRejectReason;
+                Debug.Log("[DedicatedGameMessageRouter] Player state rejected by store | userId=" +
+                          session.userId + " | roomId=" + session.roomId +
+                          " | sequence=" + message.sequence +
+                          " | reason=" + rejectReason);
+                await SendErrorAsync(connection, "player_state_rejected",
+                    "Player state rejected by store: " + rejectReason);
+                return;
+            }
+
+            if (validationServerTrace)
+            {
+                bool incomingAvatarIdPresent = !string.IsNullOrWhiteSpace(message.avatarId);
+                bool incomingAvatarRevPresent = !string.IsNullOrWhiteSpace(message.avatarRev);
+                Debug.Log("[DedicatedGameMessageRouter] SERVER_RECEIVE id=" +
+                          (incomingAvatarIdPresent ? message.avatarId.Trim() : "<empty>") +
+                          " avatarRev=" + (incomingAvatarRevPresent ? message.avatarRev.Trim() : "<empty>") +
+                          " | userId=" + session.userId + " | roomId=" + session.roomId +
+                          " | sequence=" + record.sequence + " | messageFormat=" + messageFormat +
+                          " | route=" + messageRoute);
+            }
+
             DedicatedPlayerStateBroadcastDto broadcast = DedicatedPlayerStateBroadcastDto.FromRecord(record);
             string broadcastJson = WrapPresenceEnvelope(RealtimeMessageTypes.PlayerState, JsonUtility.ToJson(broadcast), session.roomId);
 
@@ -754,6 +757,26 @@ namespace Network_A.GameServer.Gameplay
                 session.roomId,
                 broadcastJson,
                 broadcastStateToSender ? string.Empty : connection.ConnectionId);
+
+            if (validationServerTrace)
+            {
+                bool broadcastAvatarIdPresent = !string.IsNullOrWhiteSpace(record.avatarId);
+                bool broadcastAvatarRevPresent = !string.IsNullOrWhiteSpace(record.avatarRev);
+                bool incomingAvatarIdPresent = !string.IsNullOrWhiteSpace(message.avatarId);
+                bool incomingAvatarRevPresent = !string.IsNullOrWhiteSpace(message.avatarRev);
+                string avatarIdSource = incomingAvatarIdPresent
+                    ? "incoming"
+                    : (broadcastAvatarIdPresent ? "preserved_previous" : "empty");
+                string avatarRevSource = incomingAvatarRevPresent
+                    ? "incoming"
+                    : (broadcastAvatarRevPresent ? "preserved_previous" : "empty");
+                Debug.Log("[DedicatedGameMessageRouter] SERVER_BROADCAST id=" +
+                          (broadcastAvatarIdPresent ? record.avatarId.Trim() : "<empty>") +
+                          " avatarRev=" + (broadcastAvatarRevPresent ? record.avatarRev.Trim() : "<empty>") +
+                          " | userId=" + session.userId + " | roomId=" + record.roomId +
+                          " | sequence=" + record.sequence + " | broadcastCount=" + sentCount +
+                          " | avatarIdSource=" + avatarIdSource + " | avatarRevSource=" + avatarRevSource);
+            }
 
             if (sendStateAckToSender)
             {
@@ -771,14 +794,36 @@ namespace Network_A.GameServer.Gameplay
                 await connection.SendTextAsync(WrapPresenceEnvelope(RealtimeMessageTypes.PlayerStateAccepted, JsonUtility.ToJson(accepted), record.roomId));
             }
 
-            if (logPlayerStateMessages)
+            if (logPlayerStateMessages || validationServerTrace)
             {
+                string validationTraceSuffix = string.Empty;
+                if (validationServerTrace)
+                {
+                    bool incomingAvatarIdPresent = !string.IsNullOrWhiteSpace(message.avatarId);
+                    bool incomingAvatarRevPresent = !string.IsNullOrWhiteSpace(message.avatarRev);
+                    string avatarIdSource = incomingAvatarIdPresent
+                        ? "incoming"
+                        : (!string.IsNullOrWhiteSpace(record.avatarId) ? "preserved_previous" : "empty");
+                    string avatarRevSource = incomingAvatarRevPresent
+                        ? "incoming"
+                        : (!string.IsNullOrWhiteSpace(record.avatarRev) ? "preserved_previous" : "empty");
+
+                    validationTraceSuffix =
+                        " | avatarId=" + (string.IsNullOrWhiteSpace(record.avatarId) ? "<empty>" : record.avatarId) +
+                        " | avatarRev=" + (string.IsNullOrWhiteSpace(record.avatarRev) ? "<empty>" : record.avatarRev) +
+                        " | incomingAvatarId=" + (incomingAvatarIdPresent ? message.avatarId.Trim() : "<empty>") +
+                        " | incomingAvatarRev=" + (incomingAvatarRevPresent ? message.avatarRev.Trim() : "<empty>") +
+                        " | avatarIdSource=" + avatarIdSource +
+                        " | avatarRevSource=" + avatarRevSource;
+                }
+
                 Debug.Log("[DedicatedGameMessageRouter] Player state handled | userId=" +
                           session.userId + " | roomId=" + session.roomId +
                           " | sequence=" + record.sequence + " | broadcastCount=" + sentCount +
                           " | messageFormat=" + messageFormat + " | route=" + messageRoute +
                           " | outgoingMessageFormat=envelope | outgoingRoute=" +
-                          RealtimeChannels.Presence + "/" + RealtimeMessageTypes.PlayerState);
+                          RealtimeChannels.Presence + "/" + RealtimeMessageTypes.PlayerState +
+                          validationTraceSuffix);
             }
         }
 
@@ -787,33 +832,15 @@ namespace Network_A.GameServer.Gameplay
         {
             if (session != null && !string.IsNullOrWhiteSpace(session.connectionId))
             {
-                string connectionId = session.connectionId.Trim();
-                dict_lastStateSequenceByConnectionId.TryRemove(connectionId, out long _);
-
-                string suffix = "::" + connectionId;
-                foreach (string key in dict_lastStateSequenceByConnectionId.Keys)
-                {
-                    if (string.IsNullOrWhiteSpace(key)) continue;
-                    if (!key.EndsWith(suffix, StringComparison.Ordinal)) continue;
-                    dict_lastStateSequenceByConnectionId.TryRemove(key, out long _);
-                }
+                dict_lastStateSequenceByConnectionId.TryRemove(session.connectionId, out long _);
             }
 
-            if (session == null) return;
+            // Issue #23: a joining client must receive the current room state
+            // (positions + avatar selections) even when presence events are not
+            // broadcast, so late joiners see already-selected avatars.
+            SendRoomStateSnapshotToSession(session);
 
-            if (session.wasReconnectRebound)
-            {
-                SendSpawnSnapshotToSession(session);
-                SendVisibilitySnapshotToSession(session);
-
-                Debug.Log("[DedicatedGameMessageRouter] Player joined broadcast skipped for reconnect | userId=" +
-                          session.userId + " | connectionId=" + session.connectionId +
-                          " | roomId=" + session.roomId +
-                          " | reconnectRebound=True | outgoingRoute=none");
-                return;
-            }
-
-            if (!broadcastPresenceEvents) return;
+            if (!broadcastPresenceEvents || session == null) return;
 
             DedicatedPresenceEventDto evt = new DedicatedPresenceEventDto
             {
@@ -826,20 +853,15 @@ namespace Network_A.GameServer.Gameplay
                 serverId = session.serverId,
                 sessionId = session.sessionId,
                 reason = "player_registered",
-                onlineCount = playerRegistry != null
-                    ? playerRegistry.GetCurrentPlayerCountInRoom(session.roomId)
-                    : 1,
                 serverTimeUnixMs = NowUnixMs()
             };
 
             int sentCount = BroadcastToRoom(session.roomId, WrapPresenceEnvelope(RealtimeMessageTypes.PlayerJoined, JsonUtility.ToJson(evt), session.roomId), session.connectionId);
 
             SendSpawnSnapshotToSession(session);
-            SendVisibilitySnapshotToSession(session);
 
             Debug.Log("[DedicatedGameMessageRouter] Player joined broadcast | userId=" +
                       session.userId + " | sentCount=" + sentCount +
-                      " | onlineCount=" + evt.onlineCount +
                       " | outgoingMessageFormat=envelope | outgoingRoute=" +
                       RealtimeChannels.Presence + "/" + RealtimeMessageTypes.PlayerJoined);
         }
@@ -848,21 +870,6 @@ namespace Network_A.GameServer.Gameplay
         private void HandlePlayerRemoved(DedicatedPlayerSession session, string reason)
         {
             if (session == null) return;
-
-            string removedPlayerId = !string.IsNullOrWhiteSpace(session.playerId)
-                ? session.playerId.Trim()
-                : SafeForLog(session.userId);
-
-            if (!string.IsNullOrWhiteSpace(removedPlayerId))
-            {
-                string visibilityKey = BuildVisibilityKey(
-                    session.roomId,
-                    removedPlayerId);
-
-                dict_browserHiddenByRoomPlayerKey.TryRemove(
-                    visibilityKey,
-                    out bool _);
-            }
 
             if (!string.IsNullOrWhiteSpace(session.connectionId))
             {
@@ -887,9 +894,6 @@ namespace Network_A.GameServer.Gameplay
                 serverId = session.serverId,
                 sessionId = session.sessionId,
                 reason = reason,
-                onlineCount = playerRegistry != null
-                    ? playerRegistry.GetCurrentPlayerCountInRoom(session.roomId)
-                    : 0,
                 serverTimeUnixMs = NowUnixMs()
             };
 
@@ -897,7 +901,6 @@ namespace Network_A.GameServer.Gameplay
 
             Debug.Log("[DedicatedGameMessageRouter] Player left broadcast | userId=" +
                       session.userId + " | reason=" + reason + " | sentCount=" + sentCount +
-                      " | onlineCount=" + evt.onlineCount +
                       " | outgoingMessageFormat=envelope | outgoingRoute=" +
                       RealtimeChannels.Presence + "/" + RealtimeMessageTypes.PlayerLeft);
         }
@@ -1019,7 +1022,7 @@ namespace Network_A.GameServer.Gameplay
             if (targetSession == null) return 0;
             if (!string.Equals(targetSession.roomId, roomId, StringComparison.Ordinal)) return 0;
 
-            _ = connection.SendTextAsync(envelopeJson);
+            _ = SendTextObservedAsync(connection, envelopeJson);
             return 1;
         }
 
@@ -1054,145 +1057,6 @@ namespace Network_A.GameServer.Gameplay
             return string.Empty;
         }
 
-        //* این تابع وضعیت hidden پلیرهای موجود روم را هنگام ورود یا ریکانکت برای همان کلاینت می فرستد.
-        private void SendVisibilitySnapshotToSession(DedicatedPlayerSession targetSession)
-        {
-            if (targetSession == null) return;
-            if (string.IsNullOrWhiteSpace(targetSession.connectionId)) return;
-            if (string.IsNullOrWhiteSpace(targetSession.roomId)) return;
-            if (playerRegistry == null) return;
-
-            ConcurrentDictionary<string, DedicatedWebSocketConnection> connections =
-                GetConnections();
-
-            if (connections == null) return;
-
-            if (!connections.TryGetValue(
-                    targetSession.connectionId,
-                    out DedicatedWebSocketConnection targetConnection))
-            {
-                return;
-            }
-
-            if (targetConnection == null || !targetConnection.IsOpen) return;
-
-            System.Collections.Generic.List<DedicatedPlayerSession> sessions =
-                playerRegistry.CreateSnapshot();
-
-            if (sessions == null || sessions.Count <= 0) return;
-
-            int sentCount = 0;
-
-            for (int i = 0; i < sessions.Count; i++)
-            {
-                DedicatedPlayerSession remoteSession = sessions[i];
-                if (remoteSession == null) continue;
-                if (remoteSession.connectionId == targetSession.connectionId) continue;
-                if (!string.Equals(
-                        remoteSession.roomId,
-                        targetSession.roomId,
-                        StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                string remotePlayerId = !string.IsNullOrWhiteSpace(remoteSession.playerId)
-                    ? remoteSession.playerId.Trim()
-                    : SafeForLog(remoteSession.userId);
-
-                if (string.IsNullOrWhiteSpace(remotePlayerId)) continue;
-
-                string visibilityKey = BuildVisibilityKey(
-                    remoteSession.roomId,
-                    remotePlayerId);
-
-                if (!dict_browserHiddenByRoomPlayerKey.ContainsKey(visibilityKey)) continue;
-
-                DedicatedPlayerStateRecord stateRecord =
-                    ResolveStoredStateForSession(remoteSession);
-
-                if (stateRecord != null && stateRecord.sequence > 0)
-                {
-                    DedicatedPlayerStateBroadcastDto stateSnapshot =
-                        DedicatedPlayerStateBroadcastDto.FromRecord(stateRecord);
-
-                    string stateJson = WrapPresenceEnvelope(
-                        RealtimeMessageTypes.PlayerState,
-                        JsonUtility.ToJson(stateSnapshot),
-                        remoteSession.roomId);
-
-                    _ = targetConnection.SendTextAsync(stateJson);
-                }
-
-                DedicatedPlayerVisibilityBroadcastDto snapshot =
-                    DedicatedPlayerVisibilityBroadcastDto.FromSession(
-                        remoteSession,
-                        true,
-                        0L,
-                        NowUnixMs());
-
-                string json = WrapPresenceEnvelope(
-                    PlayerVisibilityMessageType,
-                    JsonUtility.ToJson(snapshot),
-                    remoteSession.roomId);
-
-                _ = targetConnection.SendTextAsync(json);
-                sentCount++;
-            }
-
-            if (sentCount > 0)
-            {
-                Debug.Log(
-                    "[DedicatedGameMessageRouter] Visibility snapshot sent | connectionId=" +
-                    targetSession.connectionId +
-                    " | roomId=" +
-                    targetSession.roomId +
-                    " | count=" +
-                    sentCount);
-            }
-        }
-
-        //* این تابع آخرین state ذخیره شده سشن را بدون وابستگی به connectionId قدیمی یا جدید پیدا می کند.
-        private DedicatedPlayerStateRecord ResolveStoredStateForSession(
-            DedicatedPlayerSession session)
-        {
-            if (session == null || playerStateStore == null) return null;
-
-            if (!string.IsNullOrWhiteSpace(session.connectionId))
-            {
-                DedicatedPlayerStateRecord byConnection =
-                    playerStateStore.GetByConnectionId(session.connectionId);
-
-                if (byConnection != null) return byConnection;
-            }
-
-            System.Collections.Generic.List<DedicatedPlayerStateRecord> states =
-                playerStateStore.CreateSnapshot();
-
-            if (states == null) return null;
-
-            for (int i = 0; i < states.Count; i++)
-            {
-                DedicatedPlayerStateRecord record = states[i];
-                if (record == null) continue;
-                if (!string.Equals(record.roomId, session.roomId, StringComparison.Ordinal)) continue;
-
-                if (!string.IsNullOrWhiteSpace(session.playerId) &&
-                    string.Equals(record.playerId, session.playerId, StringComparison.Ordinal))
-                {
-                    return record;
-                }
-
-                if (!string.IsNullOrWhiteSpace(session.userId) &&
-                    string.Equals(record.userId, session.userId, StringComparison.Ordinal))
-                {
-                    return record;
-                }
-            }
-
-            return null;
-        }
-
         //* این تابع بعد از ورود پلیر، اسنپ شات آبجکت های اسپاون شده را فقط برای همان کلاینت می فرستد.
         private void SendSpawnSnapshotToSession(DedicatedPlayerSession session)
         {
@@ -1205,11 +1069,11 @@ namespace Network_A.GameServer.Gameplay
             if (!connections.TryGetValue(session.connectionId, out DedicatedWebSocketConnection connection)) return;
             if (connection == null || !connection.IsOpen) return;
 
-            MetaverseSpawnPayload[] payloads = MetaverseSpawnManager.Instance.BuildSnapshotPayloads(session.roomId);
+            MetaverseSpawnPayload[] payloads = MetaverseSpawnManager.Instance.BuildSnapshotPayloads();
             string json = MetaverseSpawnMessageCodec.CreateSpawnSnapshotEnvelopeJson(payloads, session.roomId);
             if (string.IsNullOrWhiteSpace(json)) return;
 
-            _ = connection.SendTextAsync(json);
+            _ = SendTextObservedAsync(connection, json);
 
             Debug.Log("[DedicatedGameMessageRouter] Spawn snapshot sent | connectionId=" + session.connectionId +
                       " | roomId=" + session.roomId +
@@ -1228,18 +1092,6 @@ namespace Network_A.GameServer.Gameplay
                 {
                     return envelope.room.Trim();
                 }
-
-                if (MetaverseSpawnMessageCodec.TryReadMessage(rawJson, out _, out MetaverseSpawnPayload spawnPayload, out MetaverseDespawnPayload despawnPayload, out MetaverseSpawnPayload[] snapshotPayloads))
-                {
-                    if (spawnPayload != null && !string.IsNullOrWhiteSpace(spawnPayload.roomId)) return spawnPayload.roomId.Trim();
-                    if (despawnPayload != null && !string.IsNullOrWhiteSpace(despawnPayload.roomId)) return despawnPayload.roomId.Trim();
-                    if (snapshotPayloads != null && snapshotPayloads.Length > 0 && snapshotPayloads[0] != null && !string.IsNullOrWhiteSpace(snapshotPayloads[0].roomId)) return snapshotPayloads[0].roomId.Trim();
-                }
-
-                if (MetaverseNetworkRpcMessageCodec.TryReadPayload(rawJson, string.Empty, out MetaverseNetworkRpcPayload rpcPayload) && rpcPayload != null && !string.IsNullOrWhiteSpace(rpcPayload.roomId)) return rpcPayload.roomId.Trim();
-                if (MetaverseNetworkStateSyncMessageCodec.TryReadSyncVarPayload(rawJson, out MetaverseNetworkSyncVarPayload syncPayload) && syncPayload != null && !string.IsNullOrWhiteSpace(syncPayload.roomId)) return syncPayload.roomId.Trim();
-                if (MetaverseNetworkStateSyncMessageCodec.TryReadNetworkTransformPayload(rawJson, out MetaverseNetworkTransformPayload transformPayload) && transformPayload != null && !string.IsNullOrWhiteSpace(transformPayload.roomId)) return transformPayload.roomId.Trim();
-                if (MetaverseNetworkOwnershipMessageCodec.TryReadOwnershipPayload(rawJson, out MetaverseNetworkOwnershipPayload ownershipPayload) && ownershipPayload != null && !string.IsNullOrWhiteSpace(ownershipPayload.roomId)) return ownershipPayload.roomId.Trim();
             }
 
             return playerRegistry != null ? playerRegistry.GetPrimaryRoomId() : string.Empty;
@@ -1287,33 +1139,45 @@ namespace Network_A.GameServer.Gameplay
         }
 
         //* این تابع هنگام قطع کانکشن، وضعیت ذخیره شده آن را پاک می کند.
+        //* این ت-function وضعیت ذخیره شده روم را برای کلاینت یک کانکشن ارسال می کند.
+        private void SendRoomStateSnapshotToSession(DedicatedPlayerSession session)
+        {
+            if (session == null || string.IsNullOrWhiteSpace(session.connectionId)) return;
+            if (playerStateStore == null) return;
+
+            List<DedicatedPlayerStateRecord> records = playerStateStore.CreateRoomSnapshot(session.roomId);
+            if (records == null || records.Count == 0) return;
+
+            ConcurrentDictionary<string, DedicatedWebSocketConnection> connections = GetConnections();
+            if (connections == null) return;
+
+            if (!connections.TryGetValue(session.connectionId, out DedicatedWebSocketConnection connection)) return;
+            if (connection == null || !connection.IsOpen) return;
+
+            for (int i = 0; i < records.Count; i++)
+            {
+                DedicatedPlayerStateRecord record = records[i];
+                if (record == null) continue;
+
+                DedicatedPlayerStateBroadcastDto broadcast = DedicatedPlayerStateBroadcastDto.FromRecord(record);
+                string json = WrapPresenceEnvelope(RealtimeMessageTypes.PlayerState, JsonUtility.ToJson(broadcast), record.roomId);
+                _ = SendTextObservedAsync(connection, json);
+            }
+
+            Debug.Log("[DedicatedGameMessageRouter] Room state snapshot sent | connectionId=" +
+                      session.connectionId + " | roomId=" + session.roomId +
+                      " | count=" + records.Count);
+        }
+
         private void HandleClientDisconnected(DedicatedWebSocketConnection connection, string reason)
         {
             if (connection == null) return;
 
-            string connectionId = string.IsNullOrWhiteSpace(connection.ConnectionId)
-                ? string.Empty
-                : connection.ConnectionId.Trim();
+            dict_lastStateSequenceByConnectionId.TryRemove(connection.ConnectionId, out long _);
 
-            if (!string.IsNullOrWhiteSpace(connectionId))
-            {
-                dict_lastStateSequenceByConnectionId.TryRemove(connectionId, out long _);
+            if (playerStateStore == null) return;
 
-                string suffix = "::" + connectionId;
-                foreach (string key in dict_lastStateSequenceByConnectionId.Keys)
-                {
-                    if (string.IsNullOrWhiteSpace(key)) continue;
-                    if (!key.EndsWith(suffix, StringComparison.Ordinal)) continue;
-                    dict_lastStateSequenceByConnectionId.TryRemove(key, out long _);
-                }
-            }
-
-            // Do not remove authoritative player state merely because the websocket dropped.
-            // DedicatedTicketHandshakeHandler owns the reconnect grace decision. When the registry
-            // finally removes the player (manual close or grace expiry), HandlePlayerRemoved removes
-            // the state through the single authoritative cleanup path.
-            Debug.Log("[DedicatedGameMessageRouter] Websocket disconnect observed; player state retained until registry removal | connectionId=" +
-                      connectionId + " | reason=" + (string.IsNullOrWhiteSpace(reason) ? "unknown" : reason.Trim()));
+            playerStateStore.RemoveByConnectionId(connection.ConnectionId, reason);
         }
 
 
@@ -1325,7 +1189,7 @@ namespace Network_A.GameServer.Gameplay
             if (string.IsNullOrWhiteSpace(session.connectionId)) return false;
             if (message.sequence <= 0) return false;
 
-            string key = SafeForLog(session.roomId) + "::" + session.connectionId.Trim();
+            string key = session.connectionId.Trim();
 
             if (dict_lastStateSequenceByConnectionId.TryGetValue(key, out long lastSequence) &&
                 message.sequence <= lastSequence)
@@ -1374,7 +1238,7 @@ namespace Network_A.GameServer.Gameplay
                     continue;
                 }
 
-                _ = targetConnection.SendTextAsync(json);
+                _ = SendTextObservedAsync(targetConnection, json);
                 sentCount++;
             }
 
@@ -1506,6 +1370,27 @@ namespace Network_A.GameServer.Gameplay
         }
 
         //* این تابع پیام خطای گیم را برای همان کانکشن ارسال می کند.
+        private static async Task SendTextObservedAsync(
+            DedicatedWebSocketConnection connection,
+            string json)
+        {
+            if (connection == null) return;
+
+            try
+            {
+                await connection.SendTextAsync(json);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning(
+                    "[DedicatedGameMessageRouter] Fire-and-forget send failed | connectionId=" +
+                    connection.ConnectionId + " | " + exception.Message);
+            }
+        }
+
         private async Task SendErrorAsync(DedicatedWebSocketConnection connection, string reason, string messageText)
         {
             if (connection == null) return;
@@ -1537,29 +1422,6 @@ namespace Network_A.GameServer.Gameplay
         {
             string messageType = DedicatedRealtimeEnvelopeCodec.ReadMessageType(text);
             return string.IsNullOrWhiteSpace(messageType) ? null : new DedicatedMessageTypeDto { type = messageType };
-        }
-
-        //* این تابع کلید visibility را با روم و پلیر می سازد تا روم های یک سرور با هم قاطی نشوند.
-        private string BuildVisibilityKey(string roomId, string playerId)
-        {
-            return SafeForLog(roomId) + "::" + SafeForLog(playerId);
-        }
-
-        //* این تابع بررسی می کند پیام ورودی مربوط به visibility پلیر وب جی ال است یا نه.
-        private bool IsPlayerVisibilityMessage(string text, string messageType)
-        {
-            if (string.Equals(
-                    messageType,
-                    PlayerVisibilityMessageType,
-                    StringComparison.Ordinal))
-            {
-                return true;
-            }
-
-            return DedicatedRealtimeEnvelopeCodec.Matches(
-                text,
-                RealtimeChannels.Presence,
-                PlayerVisibilityMessageType);
         }
 
         //* این تابع بررسی می کند پیام ورودی، وضعیت پلیر از مسیر استاندارد یا قدیمی است یا نه.
@@ -1621,28 +1483,6 @@ namespace Network_A.GameServer.Gameplay
             return false;
         }
 
-        //* این تابع پیام player_visibility را از پِیلود اِنولوپ یا پیام خام می خواند.
-        private DedicatedPlayerVisibilityMessageDto ParsePlayerVisibilityMessage(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text)) return null;
-
-            try
-            {
-                string payloadJson =
-                    DedicatedRealtimeEnvelopeCodec.ReadPayloadOrRawJson(text);
-
-                return JsonUtility.FromJson<DedicatedPlayerVisibilityMessageDto>(
-                    payloadJson);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError(
-                    "[DedicatedGameMessageRouter] Player visibility parse failed | " +
-                    ex.Message);
-                return null;
-            }
-        }
-
         //* این تابع پیام player_state را از پِیلود اِنولوپ یا پیام قدیمی خام می خواند.
         private DedicatedPlayerStateMessageDto ParsePlayerStateMessage(string text)
         {
@@ -1651,7 +1491,25 @@ namespace Network_A.GameServer.Gameplay
             try
             {
                 string payloadJson = DedicatedRealtimeEnvelopeCodec.ReadPayloadOrRawJson(text);
-                return JsonUtility.FromJson<DedicatedPlayerStateMessageDto>(payloadJson);
+                DedicatedPlayerStateMessageDto dto = JsonUtility.FromJson<DedicatedPlayerStateMessageDto>(payloadJson);
+                if (dto != null && string.IsNullOrEmpty(dto.avatarId))
+                {
+                    // Legacy flat/nested client format (RealtimeMovementPayloadJson):
+                    // avatarCode is the documented alias for avatarId, and
+                    // clientTimestampUnixMs is the fallback for timestampUnixMs.
+                    Network_A.GameIntegration.Movement.RealtimeMovementSnapshot snapshot;
+                    if (Network_A.GameIntegration.Movement.RealtimeMovementPayloadJson.TryParse(payloadJson, out snapshot))
+                    {
+                        if (string.IsNullOrEmpty(dto.avatarId) && !string.IsNullOrEmpty(snapshot.avatarId))
+                            dto.avatarId = snapshot.avatarId;
+                        if (string.IsNullOrEmpty(dto.avatarRev) && !string.IsNullOrEmpty(snapshot.avatarRev))
+                            dto.avatarRev = snapshot.avatarRev;
+                        if (dto.sequence <= 0) dto.sequence = snapshot.sequence;
+                        if (dto.timestampUnixMs <= 0)
+                            dto.timestampUnixMs = snapshot.sentAtMs > 0 ? snapshot.sentAtMs : snapshot.receivedAtMs;
+                    }
+                }
+                return dto;
             }
             catch (Exception ex)
             {
@@ -1689,57 +1547,6 @@ namespace Network_A.GameServer.Gameplay
     }
 
     [Serializable]
-    public class DedicatedPlayerVisibilityMessageDto
-    {
-        public string type;
-        public bool hidden;
-        public string userId;
-        public string playerId;
-        public string roomId;
-        public string serverId;
-        public string sessionId;
-        public long clientTimeUnixMs;
-    }
-
-    [Serializable]
-    public class DedicatedPlayerVisibilityBroadcastDto
-    {
-        public string type;
-        public bool hidden;
-        public string userId;
-        public string playerId;
-        public string userName;
-        public string connectionId;
-        public string roomId;
-        public string serverId;
-        public string sessionId;
-        public long clientTimeUnixMs;
-        public long serverTimeUnixMs;
-
-        public static DedicatedPlayerVisibilityBroadcastDto FromSession(
-            DedicatedPlayerSession session,
-            bool hidden,
-            long clientTimeUnixMs,
-            long serverTimeUnixMs)
-        {
-            return new DedicatedPlayerVisibilityBroadcastDto
-            {
-                type = "player_visibility",
-                hidden = hidden,
-                userId = session != null ? session.userId : string.Empty,
-                playerId = session != null ? session.playerId : string.Empty,
-                userName = session != null ? session.userName : string.Empty,
-                connectionId = session != null ? session.connectionId : string.Empty,
-                roomId = session != null ? session.roomId : string.Empty,
-                serverId = session != null ? session.serverId : string.Empty,
-                sessionId = session != null ? session.sessionId : string.Empty,
-                clientTimeUnixMs = clientTimeUnixMs,
-                serverTimeUnixMs = serverTimeUnixMs
-            };
-        }
-    }
-
-    [Serializable]
     public class DedicatedPlayerStateMessageDto
     {
         public string type;
@@ -1759,14 +1566,17 @@ namespace Network_A.GameServer.Gameplay
         public float ry;
         public float rz;
         public float rw;
-
         public float vx;
         public float vy;
         public float vz;
+
+        public string avatarId;
+        public string avatarRev;
     }
 
     [Serializable]
-    public class DedicatedPlayerStateBroadcastDto
+    public class 
+DedicatedPlayerStateBroadcastDto
     {
         public string type;
         public string userId;
@@ -1793,6 +1603,9 @@ namespace Network_A.GameServer.Gameplay
         public float vx;
         public float vy;
         public float vz;
+
+        public string avatarId;
+        public string avatarRev;
 
         //* این تابع پیام قابل پخش player_state را از رکورد ذخیره شده می سازد.
         public static DedicatedPlayerStateBroadcastDto FromRecord(DedicatedPlayerStateRecord record)
@@ -1823,7 +1636,10 @@ namespace Network_A.GameServer.Gameplay
 
                 vx = record.vx,
                 vy = record.vy,
-                vz = record.vz
+                vz = record.vz,
+
+                avatarId = record.avatarId,
+                avatarRev = record.avatarRev
             };
         }
     }
@@ -1852,7 +1668,6 @@ namespace Network_A.GameServer.Gameplay
         public string serverId;
         public string sessionId;
         public string reason;
-        public int onlineCount;
         public long serverTimeUnixMs;
     }
 

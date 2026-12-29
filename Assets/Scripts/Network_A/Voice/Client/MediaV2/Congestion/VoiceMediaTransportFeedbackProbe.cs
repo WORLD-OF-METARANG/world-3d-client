@@ -6,6 +6,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
     internal static class VoiceMediaTransportFeedbackProbe
     {
         // این تابع آزمون مصنوعی فاز دوازده را فقط با آرگومان صریح اجرا می کند و به مسیر صدای واقعی متصل نمی شود.
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
         private static void RunWhenRequested()
         {
@@ -19,6 +20,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
                 Debug.LogError("VME2_PHASE12_FEEDBACK_SYNTHETIC=FAIL | error=" + exception.Message + " | feedsProductionVoice=False");
             }
         }
+#endif
 
         private static void RunSynthetic()
         {

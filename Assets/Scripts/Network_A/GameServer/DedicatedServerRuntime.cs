@@ -15,6 +15,9 @@ namespace Network_A.GameServer
         public DedicatedServerConfigData CurrentConfig { get; private set; }
 
         private readonly List<string> list_BoundRoomId = new List<string>();
+        private bool headlessFramePacingApplied;
+        private int previousTargetFrameRate;
+        private int previousVSyncCount;
 
         public event Action<DedicatedServerConfigData> RuntimeStarted;
         public event Action RuntimeStopped;
@@ -109,6 +112,7 @@ namespace Network_A.GameServer
 
             CurrentConfig = config.CreateSnapshot();
             IsRunning = true;
+            ApplyHeadlessFramePacing(CurrentConfig);
 
             Log("Dedicated runtime started.");
             Log(config.ToDebugText());
@@ -127,6 +131,7 @@ namespace Network_A.GameServer
             }
 
             IsRunning = false;
+            RestoreHeadlessFramePacing();
 
             Log("Dedicated runtime stopped.");
             RuntimeStopped?.Invoke();
@@ -239,6 +244,39 @@ namespace Network_A.GameServer
         {
             DedicatedServerConfigData snapshot = GetCurrentConfig();
             return snapshot != null && snapshot.runMode == DedicatedServerRunMode.LinuxHeadlessServer;
+        }
+
+        //* این تابع در بیلد سرور لینوکس هدلس، حلقه اصلی را با tickRate همگام می کند تا هسته CPU بیکار نسوزد.
+        private void ApplyHeadlessFramePacing(DedicatedServerConfigData snapshot)
+        {
+            if (snapshot == null) return;
+            if (snapshot.runMode != DedicatedServerRunMode.LinuxHeadlessServer) return;
+            if (Application.isEditor && !Application.isBatchMode) return;
+            if (headlessFramePacingApplied) return;
+
+            int targetFrameRate = Mathf.Max(1, snapshot.tickRate);
+            previousTargetFrameRate = Application.targetFrameRate;
+            previousVSyncCount = QualitySettings.vSyncCount;
+
+            // VSync must be disabled for Application.targetFrameRate to take effect.
+            QualitySettings.vSyncCount = 0;
+            Application.targetFrameRate = targetFrameRate;
+            headlessFramePacingApplied = true;
+
+            Log("Headless frame pacing applied | targetFrameRate=" + targetFrameRate +
+                " | tickRate=" + snapshot.tickRate + " | vSyncCount=0");
+        }
+
+        //* این تابع تنظیمات فریم ریت اعمال شده در سرور هدلس را هنگام توقف ران تایم برمی گرداند.
+        private void RestoreHeadlessFramePacing()
+        {
+            if (!headlessFramePacingApplied) return;
+
+            Application.targetFrameRate = previousTargetFrameRate;
+            QualitySettings.vSyncCount = previousVSyncCount;
+            headlessFramePacingApplied = false;
+
+            Log("Headless frame pacing restored | targetFrameRate=" + Application.targetFrameRate);
         }
 
         private string SafeTrim(string value)

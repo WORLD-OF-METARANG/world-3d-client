@@ -67,14 +67,31 @@ namespace Network_A.Voice.Client.Routing.WebGL
                 return;
             }
 
-            if (realtimeRoomGameServerManager.IsInsidePublicLobbyRoom)
+            Scene activeScene = SceneManager.GetActiveScene();
+
+            // Auto lobby enter / auto dedicated connect must never leave the Lobby scene.
+            // While in Lobby 1 WebGL, scene entry is allowed only after the existing
+            // environment/building button registered an explicit user request.
+            bool inLobbyScene = activeScene.IsValid() &&
+                string.Equals(activeScene.name, VoiceWebGLLobbyRouteSelection.LobbySceneName, System.StringComparison.Ordinal);
+            if (inLobbyScene)
             {
-                Debug.Log("VOICE_WEBGL_SCENE_ROUTE=SKIP | reason=public_lobby");
-                return;
+                if (!Network_A.Lobby.Lobby1RealtimeSceneController.UserEnvironmentEntryRequested)
+                {
+                    Debug.Log("VOICE_WEBGL_SCENE_ROUTE=BLOCKED_WAITING_FOR_USER_BUTTON | scene=" + activeScene.name);
+                    return;
+                }
+
+#if UNITY_WEBGL || UNITY_EDITOR
+                // WebGL lobby has no Set Voice button. Choose the route BEFORE the load
+                // (the Binder runs later). Editor is included because this WebGL lobby is
+                // tested in Play Mode.
+                WebGlVoiceOnlySceneTargetWrapper.ResolveForBuildingRoom();
+                Debug.Log("VOICE_WEBGL_SCENE_ROUTE=VOICE_SELECTED_BEFORE_LOAD | scene=" + activeScene.name + " | source=user_environment_button");
+#endif
             }
 
             string targetSceneName = VoiceWebGLLobbyRouteSelection.ResolveGameplaySceneName(VoiceWebGLLobbyRouteSelection.NormalGameplaySceneName);
-            Scene activeScene = SceneManager.GetActiveScene();
 
             if (activeScene.IsValid() && activeScene.name == targetSceneName)
             {

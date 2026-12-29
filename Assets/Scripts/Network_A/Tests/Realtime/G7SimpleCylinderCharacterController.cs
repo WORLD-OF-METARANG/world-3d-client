@@ -22,6 +22,8 @@ public class G7SimpleCylinderCharacterController : MonoBehaviour
     private Vector2 moveInput;
     private bool jumpPressed;
 
+    public Vector2 GetMoveInput() => moveInput;
+
     private void Awake()
     {
         characterController = GetComponent<CharacterController>();

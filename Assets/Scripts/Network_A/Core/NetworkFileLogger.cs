@@ -4,13 +4,8 @@ using System.IO;
 using System.Text;
 using UnityEngine;
 
-#if UNITY_EDITOR
-using UnityEditor;
-#endif
-
 namespace Network_A.Core
 {
-    [DefaultExecutionOrder(-11000)]
     public class NetworkFileLogger : MonoBehaviour
     {
         public static NetworkFileLogger Instance { get; private set; }
@@ -36,7 +31,6 @@ namespace Network_A.Core
         bool isInitialized;
         bool reportsGenerated;
         static bool isCreating;
-        static bool isQuitting;
 
         public static string CurrentLogFilePath => Instance != null ? Instance.logFilePath : string.Empty;
         public static string CurrentMarkdownFilePath => Instance != null ? Instance.markdownFilePath : string.Empty;
@@ -60,79 +54,33 @@ namespace Network_A.Core
             public List<LogEntry> Entries = new List<LogEntry>();
         }
 
-        //* پیش از هر اجرای Play، وضعیت‌های static را حتی در حالت Domain Reload خاموش پاک می‌کند.
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        static void ResetStaticState()
-        {
-            Instance = null;
-            isCreating = false;
-            isQuitting = false;
-
-#if UNITY_EDITOR
-            EditorApplication.playModeStateChanged -= HandleEditorPlayModeStateChanged;
-#endif
-        }
-
-        //* لاگر را پیش از بارگذاری اولین صحنه، فقط در زمان پلی به‌صورت خودکار ایجاد می‌کند.
+        //* Creates logger automatically before the first scene starts.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         static void CreateLoggerOnLoad()
         {
-            if (!Application.isPlaying) return;
-
-#if UNITY_EDITOR
-            EditorApplication.playModeStateChanged -= HandleEditorPlayModeStateChanged;
-            EditorApplication.playModeStateChanged += HandleEditorPlayModeStateChanged;
-#endif
-
             EnsureInstance();
         }
 
-        //* یک نمونه خودکار لاگر را فقط هنگام Play ایجاد می‌کند.
-        //* فراخوانی این تابع در Edit Mode هیچ GameObject جدیدی داخل صحنه نمی‌سازد.
+        //* Ensures that the logger exists in the scene.
         public static NetworkFileLogger EnsureInstance()
         {
             if (Instance != null) return Instance;
-            if (!Application.isPlaying || isQuitting || isCreating) return null;
-
-            NetworkFileLogger existing = UnityEngine.Object.FindFirstObjectByType<NetworkFileLogger>(
-                FindObjectsInactive.Include);
-
-            if (existing != null)
-            {
-                Instance = existing;
-                existing.InitializeLogger();
-                return existing;
-            }
+            if (isCreating) return null;
 
             isCreating = true;
-
-            try
-            {
-                GameObject go = new GameObject("Network_A_FileLogger");
-
-#if UNITY_EDITOR
-                //* از ذخیره‌شدن تصادفی شیء runtime داخل فایل صحنه جلوگیری می‌کند.
-                go.hideFlags = HideFlags.DontSaveInEditor;
-#endif
-
-                NetworkFileLogger logger = go.AddComponent<NetworkFileLogger>();
-                DontDestroyOnLoad(go);
-                return logger;
-            }
-            finally
-            {
-                isCreating = false;
-            }
+            var go = new GameObject("Network_A_FileLogger");
+            DontDestroyOnLoad(go);
+            var logger = go.AddComponent<NetworkFileLogger>();
+            isCreating = false;
+            return logger;
         }
 
-        //* نمونه سراسری را آماده و برای همان اجرای Play فایل گزارش جدید ایجاد می‌کند.
+        //* Initializes logger singleton and creates a new log file for the current Play session.
         void Awake()
         {
-            if (!Application.isPlaying) return;
-
             if (Instance != null && Instance != this)
             {
-                Destroy(gameObject);
+                Destroy(this);
                 return;
             }
 
@@ -141,60 +89,22 @@ namespace Network_A.Core
             InitializeLogger();
         }
 
-        //* منابع لاگر را آزاد و مرجع static را پاک می‌کند.
+        //* Releases logger resources when the object is destroyed.
         void OnDestroy()
         {
-            if (Instance != this) return;
-
-            ShutdownLogger();
-            Instance = null;
-            isCreating = false;
+            if (Instance == this) ShutdownLogger();
         }
 
-        //* هنگام خروج برنامه، ایجاد دوباره لاگر را متوقف و فایل‌ها را کامل می‌کند.
+        //* Releases logger resources when application quits.
         void OnApplicationQuit()
         {
-            isQuitting = true;
             ShutdownLogger();
         }
-
-#if UNITY_EDITOR
-        //* هنگام Stop کردن Play، شیء runtime را فوراً حذف می‌کند تا داخل صحنه Edit Mode باقی نماند.
-        static void HandleEditorPlayModeStateChanged(PlayModeStateChange state)
-        {
-            if (state == PlayModeStateChange.ExitingPlayMode)
-            {
-                isQuitting = true;
-
-                NetworkFileLogger logger = Instance;
-                if (logger != null)
-                {
-                    logger.ShutdownLogger();
-                    Instance = null;
-                    UnityEngine.Object.DestroyImmediate(logger.gameObject);
-                }
-            }
-            else if (state == PlayModeStateChange.EnteredEditMode)
-            {
-                Instance = null;
-                isCreating = false;
-                isQuitting = false;
-                EditorApplication.playModeStateChanged -= HandleEditorPlayModeStateChanged;
-            }
-        }
-#endif
 
         //* Creates log directory, creates session log file and starts capturing Unity logs.
         public void InitializeLogger()
         {
-            if (isInitialized || !Application.isPlaying || isQuitting) return;
-
-            lock (lockObject)
-            {
-                allEntries.Clear();
-                requestGroups.Clear();
-                nonRequestEntries.Clear();
-            }
+            if (isInitialized) return;
 
             sessionId = DateTime.Now.ToString("yyyyMMdd_HHmmss");
             string logDirectory = Path.Combine(Application.persistentDataPath, folderName);
@@ -294,20 +204,14 @@ namespace Network_A.Core
         //* Writes a log entry to file and optionally to Unity console.
         static void Write(string level, string tag, string message)
         {
-            NetworkFileLogger logger = EnsureInstance();
-
-            if (logger == null)
+            EnsureInstance();
+            if (Instance == null)
             {
-                //* خارج از Play چیزی ساخته نمی‌شود؛ در زمان خروج نیز از ایجاد مجدد جلوگیری می‌شود.
-                if (Application.isPlaying && !isQuitting)
-                {
-                    Debug.Log("[Network_A_FileLoggerMissing] [" + level + "] [" + tag + "] " + message);
-                }
-
+                Debug.Log("[Network_A_FileLoggerMissing] [" + level + "] [" + tag + "] " + message);
                 return;
             }
 
-            logger.WriteInternal(level, tag, message);
+            Instance.WriteInternal(level, tag, message);
         }
 
         //* Writes one formatted line to the raw log file and stores it for grouped reports.

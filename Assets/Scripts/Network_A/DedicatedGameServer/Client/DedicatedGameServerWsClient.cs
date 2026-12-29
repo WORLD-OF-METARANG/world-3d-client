@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Network_A.Avatar;
 using Network_A.Realtime.Protocol;
 using Network_A.Realtime.Transport;
 using UnityEngine;
@@ -62,6 +63,9 @@ namespace Network_A.DedicatedGameServer.Client
         private long pendingPlayerResumeSequence;
         private string pendingPlayerResumePlayerId = string.Empty;
         private string pendingPlayerResumeRoomId = string.Empty;
+        private string lastLocalAvatarId = string.Empty;
+        private string lastLocalAvatarRev = string.Empty;
+        private int playerStateSendLogCount;
 
         public bool IsConnected { get; private set; }
         public bool IsAuthenticated { get; private set; }
@@ -69,7 +73,6 @@ namespace Network_A.DedicatedGameServer.Client
 
         public string ConnectionId { get; private set; }
         public string UserId { get; private set; }
-        public string UserName { get; private set; }
         public string PlayerId { get; private set; }
         public string RoomId { get; private set; }
         public string ServerId { get; private set; }
@@ -106,6 +109,7 @@ namespace Network_A.DedicatedGameServer.Client
 
         private void Awake()
         {
+            Debug.Log("BUILD_MARKER avatar_fix_2026_12_21");
             if (Instance == null)
             {
                 Instance = this;
@@ -295,9 +299,11 @@ namespace Network_A.DedicatedGameServer.Client
             };
 
             ClearPendingPlayerResumeState();
+            lastLocalAvatarId = string.Empty;
+            lastLocalAvatarRev = string.Empty;
+            playerStateSendLogCount = 0;
 
             UserId = authTicket.userId;
-            UserName = authTicket.userName;
             PlayerId = authTicket.playerId;
             RoomId = authTicket.roomId;
             ServerId = authTicket.serverId;
@@ -338,16 +344,59 @@ namespace Network_A.DedicatedGameServer.Client
             }
         }
 
+        //* این تابع آخرین آواتار منتشرشده لوکال را کش می کند تا همه player_state های خروجی آن را همراه داشته باشند.
+        public void CacheLocalAvatar(string avatarId, string avatarRev = null)
+        {
+            string safeAvatarId = SafeTrim(avatarId);
+            if (string.IsNullOrEmpty(safeAvatarId)) return;
+
+            string safeAvatarRev = SafeTrim(avatarRev);
+            bool isSameAvatar = string.Equals(lastLocalAvatarId, safeAvatarId, StringComparison.Ordinal);
+            if (!isSameAvatar)
+            {
+                lastLocalAvatarRev = safeAvatarRev;
+            }
+            else if (!string.IsNullOrEmpty(safeAvatarRev))
+            {
+                lastLocalAvatarRev = safeAvatarRev;
+            }
+
+            lastLocalAvatarId = safeAvatarId;
+        }
+
         public async Task<bool> SendPlayerStateAsync(
             Vector3 position,
             Quaternion rotation,
             Vector3 velocity,
             long sequence,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string avatarId = null,
+            string avatarRev = null)
         {
             if (!IsConnected || !IsAuthenticated)
             {
                 return false;
+            }
+
+            string safeAvatarId = SafeTrim(avatarId);
+            string safeAvatarRev = SafeTrim(avatarRev);
+            if (!string.IsNullOrEmpty(safeAvatarId))
+            {
+                CacheLocalAvatar(safeAvatarId, safeAvatarRev);
+            }
+            else
+            {
+                safeAvatarId = lastLocalAvatarId;
+            }
+            safeAvatarRev = lastLocalAvatarRev;
+
+            AvatarValidationSyncHook.AvatarFieldMode avatarFieldMode = AvatarValidationSyncHook.OutgoingAvatarFieldMode;
+            if (avatarFieldMode != AvatarValidationSyncHook.AvatarFieldMode.None)
+            {
+                // Validation-only empty/omitted field window: keep the local avatar cache
+                // untouched so normal updates immediately restore the selection afterwards.
+                safeAvatarId = string.Empty;
+                safeAvatarRev = string.Empty;
             }
 
             DedicatedPlayerStateDto message = new DedicatedPlayerStateDto
@@ -372,13 +421,52 @@ namespace Network_A.DedicatedGameServer.Client
 
                 vx = velocity.x,
                 vy = velocity.y,
-                vz = velocity.z
+                vz = velocity.z,
+
+                avatarId = safeAvatarId,
+                avatarRev = safeAvatarRev
             };
+
+            string payloadJson = JsonUtility.ToJson(message);
+            if (avatarFieldMode == AvatarValidationSyncHook.AvatarFieldMode.Omitted)
+            {
+                string stripped = payloadJson.Replace(",\"avatarId\":\"\",\"avatarRev\":\"\"", string.Empty);
+                if (string.Equals(stripped, payloadJson, StringComparison.Ordinal))
+                {
+                    Debug.LogWarning("[DedicatedGameServerWsClient] Validation omitted-field strip did not match generated payload.");
+                }
+                else
+                {
+                    payloadJson = stripped;
+                }
+            }
+
+            playerStateSendLogCount++;
+            if (AvatarValidationSyncHook.CorrelationEnabled)
+            {
+                Debug.Log("SEND_STATE id=" + AvatarValidationSyncHook.FormatValue(safeAvatarId) +
+                          " seq=" + sequence +
+                          " | avatarRev=" + AvatarValidationSyncHook.FormatValue(safeAvatarRev) +
+                          " | avatarFieldMode=" + avatarFieldMode +
+                          " | payloadHasAvatarId=" + payloadJson.Contains("\"avatarId\"") +
+                          " | payloadHasAvatarRev=" + payloadJson.Contains("\"avatarRev\"") +
+                          AvatarValidationSyncHook.CorrelationSuffix(
+                              playerId: PlayerId,
+                              roomId: RoomId,
+                              sequence: sequence.ToString(),
+                              avatarId: safeAvatarId,
+                              avatarRev: safeAvatarRev,
+                              extra: "userId=" + UserId + " | serverId=" + ServerId));
+            }
+            else if (playerStateSendLogCount <= 3 || playerStateSendLogCount % 12 == 0)
+            {
+                Debug.Log("SEND_STATE id=" + safeAvatarId + " seq=" + sequence);
+            }
 
             return await SendEnvelopeAsync(
                 RealtimeChannels.Presence,
                 RealtimeMessageTypes.PlayerState,
-                JsonUtility.ToJson(message),
+                payloadJson,
                 RoomId,
                 false,
                 cancellationToken);
@@ -922,7 +1010,6 @@ namespace Network_A.DedicatedGameServer.Client
             {
                 ConnectionId = authOk.connectionId;
                 UserId = authOk.userId;
-                if (!string.IsNullOrWhiteSpace(authOk.userName)) UserName = authOk.userName.Trim();
                 PlayerId = authOk.playerId;
                 RoomId = authOk.roomId;
                 ServerId = authOk.serverId;
@@ -1348,7 +1435,6 @@ namespace Network_A.DedicatedGameServer.Client
             public bool ok;
             public string reason;
             public string userId;
-            public string userName;
             public string playerId;
             public string connectionId;
             public string roomId;
@@ -1402,6 +1488,9 @@ namespace Network_A.DedicatedGameServer.Client
             public float vx;
             public float vy;
             public float vz;
+
+            public string avatarId;
+            public string avatarRev;
         }
     }
 }

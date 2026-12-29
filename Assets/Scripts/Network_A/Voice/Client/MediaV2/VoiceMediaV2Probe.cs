@@ -14,12 +14,14 @@ namespace Network_A.Voice.Client.MediaV2
         private const string LiveProbeArgument = "--vme2-phase9-live-test";
 
         //* این تابع فقط در صورت وجود آرگومان آزمون، نمونه مستقل فاز نه را ایجاد می کند.
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Bootstrap()
         {
             if (!HasArgument(ProbeArgument) && !HasArgument(LiveProbeArgument)) return;
             GameObject target = new GameObject("VME2_PHASE9_Media_Probe"); DontDestroyOnLoad(target); target.AddComponent<VoiceMediaV2Probe>();
         }
+#endif
 
         //* این تابع خط فرمان برنامه را برای نشانگر اجرای آزمون فاز نه بررسی می کند.
         private static bool HasArgument(string expected)

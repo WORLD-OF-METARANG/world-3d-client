@@ -31,17 +31,21 @@ namespace Meta.EditorTools
 
             if (forceRecreate)
             {
-                var oldRoot = GameObject.Find(ROOT_NAME);
-                var oldHud = GameObject.Find(HUD_NAME);
+                var oldRoot = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);
+                var oldHud = MetaModuleTestUI_Menus.FindObject(HUD_NAME);
                 if (oldRoot != null) Undo.DestroyObjectImmediate(oldRoot);
                 if (oldHud != null) Undo.DestroyObjectImmediate(oldHud);
             }
 
-            var root = GameObject.Find(ROOT_NAME);
+            var root = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);   // inactive-aware
             if (root != null)
             {
+                RepairRunner(root);
+                RepositionPanelBottomRight();
                 Selection.activeGameObject = root;
-                Debug.Log($"[DayNightControl] Control panel already present: {ROOT_NAME}");
+                MetaModuleTestUI_Menus.ApplyDefaultHidden(ROOT_NAME, HUD_NAME);
+                EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
+                Debug.Log("[DayNightControl] Control panel already present - re-wired and hidden by default (Tools/Meta/DayNight/Show Control UI).");
                 return;
             }
 
@@ -52,15 +56,160 @@ namespace Meta.EditorTools
             panelTool.ButtonsWiredExternally = true;
 
             CreateHUD(root);
+            RepairRunner(root);   // wires the rig's SceneTool + removes any stale duplicate card
+
+            // Test control UI must never ship visible (it would stack with the other two cards).
+            MetaModuleTestUI_Menus.ApplyDefaultHidden(ROOT_NAME, HUD_NAME);
 
             Selection.activeGameObject = root;
             EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
-            Debug.Log($"[DayNightControl] Created {ROOT_NAME}. Play -> use ON/OFF/Reset.");
+            Debug.Log($"[DayNightControl] Created {ROOT_NAME} bottom-right, hidden by default. Play -> Meta Test burger or Tools/Meta/DayNight/Show Control UI.");
+        }
+
+        /// <summary>
+        /// Repair the WIRING only (no card creation): remove the runner's RequireComponent ghost,
+        /// remove stale duplicate cards, point the runner + every legacy DayNight_SceneTool at the
+        /// REAL Meta_DayNightCycle, and wire the current card's buttons/status.
+        /// </summary>
+        private static void RepairRunner(GameObject root)
+        {
+            // [RequireComponent] used to auto-add a second Meta_DayNightCycle on the runner. It
+            // activates with the test UI and can drive an empty cycle, so remove it in Edit mode.
+            RemoveGhostCycles(root);
+
+            var runner = root.GetComponent<DayNight_ControlPanel>();
+            if (runner == null)
+            {
+                runner = Undo.AddComponent<DayNight_ControlPanel>(root);
+                runner.ButtonsWiredExternally = true;
+            }
+            runner.ButtonsWiredExternally = true;
+
+            var hud = MetaModuleTestUI_Menus.FindObject(HUD_NAME);
+            Transform panelGO = DayNight_ControlPanel.FindBestPanel();
+            RemoveDuplicatePanels(hud, panelGO);
+
+            if (panelGO != null)
+            {
+                MiniMap_ControlPanel_Setup.SetField(runner, "_onButton", panelGO.Find(ROW_NAME + "/ON")?.GetComponent<Button>());
+                MiniMap_ControlPanel_Setup.SetField(runner, "_offButton", panelGO.Find(ROW_NAME + "/OFF")?.GetComponent<Button>());
+                MiniMap_ControlPanel_Setup.SetField(runner, "_resetButton", panelGO.Find(ROW_NAME + "/Reset")?.GetComponent<Button>());
+                MiniMap_ControlPanel_Setup.SetField(runner, "_statusText", panelGO.Find("StatusText")?.GetComponent<Text>());
+            }
+            else
+            {
+                Debug.LogWarning("[DayNightControl] Control panel UI not found for rewiring - delete " +
+                                 ROOT_NAME + " and run DayNight Setup again to rebuild it.");
+            }
+
+            // NEVER the ghost duplicate mounted on the runner root itself.
+            SetRealCycle(runner, root.transform);
+
+            // Any legacy SceneTool next to the rig (or stray in the scene) gets the same real refs.
+            // The status text can point at the current card: SceneTool.Update skips writing when
+            // its parent is Meta_DayNight_ControlPanel, so there is still exactly one writer.
+            Transform legacyPanel = hud != null ? hud.transform.Find("Meta_DayNight_Controls") : null;
+            foreach (var tool in Object.FindObjectsByType<DayNight_SceneTool>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            {
+                if (tool == null) continue;
+
+                var real = DayNight_ControlPanel.BestDayNightInstance(tool.transform);
+                if (real == null)
+                {
+                    var own = tool.GetComponent<Meta_DayNightCycle>();
+                    if (own != null && !DayNight_ControlPanel.IsGhostCandidate(own)) real = own;
+                }
+                MiniMap_ControlPanel_Setup.SetField(tool, "_dayNight", real);
+                MiniMap_ControlPanel_Setup.SetField(tool, "_toggleButton", panelGO?.Find(ROW_NAME + "/ON")?.GetComponent<Button>());
+                MiniMap_ControlPanel_Setup.SetField(tool, "_forceResetButton", panelGO?.Find(ROW_NAME + "/Reset")?.GetComponent<Button>());
+                MiniMap_ControlPanel_Setup.SetField(tool, "_statusText",
+                    legacyPanel?.Find("StatusText")?.GetComponent<Text>() ??
+                    panelGO?.Find("StatusText")?.GetComponent<Text>());
+                MiniMap_ControlPanel_Setup.SetField(tool, "_rotationSpeedSlider",
+                    legacyPanel != null ? legacyPanel.GetComponentInChildren<Slider>(true) : null);
+                EditorUtility.SetDirty(tool);
+            }
+
+            EditorUtility.SetDirty(runner);
+        }
+
+        /// <summary>Removes the auto-added ghost cycle on the runner root (Edit mode only).</summary>
+        private static void RemoveGhostCycles(GameObject root)
+        {
+            if (root == null) return;
+
+            foreach (var cycle in root.GetComponents<Meta_DayNightCycle>())
+            {
+                if (cycle == null || !DayNight_ControlPanel.IsGhostCandidate(cycle)) continue;
+                Debug.Log($"[DayNightControl] Removing ghost Meta_DayNightCycle from '{root.name}' " +
+                          "(no rig ownership; the real cycle is on Meta_DayNight_Rig).");
+                Undo.DestroyObjectImmediate(cycle);
+            }
+        }
+
+        /// <summary>Keeps only the best control card; older Setup runs left an inactive duplicate.</summary>
+        private static void RemoveDuplicatePanels(GameObject hud, Transform keep)
+        {
+            if (hud == null) return;
+
+            foreach (var t in hud.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null || t == keep || t.name != PANEL_NAME) continue;
+                Debug.Log($"[DayNightControl] Removing duplicate control panel '{t.name}' " +
+                          $"(kept '{(keep != null ? keep.name : "none")}').");
+                Undo.DestroyObjectImmediate(t.gameObject);
+            }
+        }
+
+        /// <summary>Points runner at the best-scored (non-ghost) cycle; never at a runner duplicate.</summary>
+        private static void SetRealCycle(DayNight_ControlPanel runner, Transform notOn)
+        {
+            var best = DayNight_ControlPanel.BestDayNightInstance(notOn);
+            if (best != null)
+            {
+                MiniMap_ControlPanel_Setup.SetField(runner, "_dayNight", best);
+                return;
+            }
+
+            Debug.LogWarning("[DayNightControl] No real Meta_DayNightCycle found (sun assigned) - " +
+                             "run Tools/Meta/DayNight/Setup to rebuild the rig.");
+        }
+
+        /// <summary>Wiring-only entry for the Tools menus (NO card creation).</summary>
+        internal static void Rewire()
+        {
+            var root = MetaModuleTestUI_Menus.FindObject(ROOT_NAME);
+            if (root == null)
+            {
+                Debug.Log("[DayNightControl] No control runner in scene - nothing to rewire.");
+                return;
+            }
+            RepairRunner(root);
+            RepositionPanelBottomRight();
+            Debug.Log("[DayNightControl] Runner re-wired (real cycle + card buttons + legacy SceneTools).");
+        }
+        /// <summary>
+        /// The cards used to stack bottom-left; MiniMap keeps its bottom-left slot and CameraForce
+        /// moved top-right, so DayNight now owns the BOTTOM-RIGHT corner. Also repairs legacy scenes
+        /// (a panel built with the old coordinates). Transform writes are safe on inactive objects.
+        /// </summary>
+        internal static void RepositionPanelBottomRight()
+        {
+            var panel = DayNight_ControlPanel.FindBestPanel();
+            var rect = panel != null ? panel.GetComponent<RectTransform>() : null;
+            if (rect == null)
+            {
+                Debug.LogWarning("[DayNightControl] Control panel transform not found - reposition skipped.");
+                return;
+            }
+            rect.anchorMin = rect.anchorMax = new Vector2(1f, 0f);
+            rect.pivot = new Vector2(1f, 0f);
+            rect.anchoredPosition = new Vector2(-20f, 20f);
         }
 
         private static void CreateHUD(GameObject root)
         {
-            var canvasGO = GameObject.Find(HUD_NAME);
+            var canvasGO = MetaModuleTestUI_Menus.FindObject(HUD_NAME);   // inactive-aware
             if (canvasGO == null)
             {
                 canvasGO = new GameObject(HUD_NAME);
@@ -83,18 +232,25 @@ namespace Meta.EditorTools
                 if (inputMod != null) es.AddComponent(inputMod);
             }
 
+            // A force-recreate may leave an inactive stale card behind if the HUD itself was reused;
+            // never stack two cards with the same name.
+            foreach (var stale in canvasGO.GetComponentsInChildren<Transform>(true))
+            {
+                if (stale != null && stale.name == PANEL_NAME)
+                    Undo.DestroyObjectImmediate(stale.gameObject);
+            }
+
             var panelGO = new GameObject(PANEL_NAME);
             Undo.RegisterCreatedObjectUndo(panelGO, "Create DayNight Control Panel");
             panelGO.transform.SetParent(canvasGO.transform, false);
             var panelRect = panelGO.AddComponent<RectTransform>();
-            // BOTTOM-LEFT stack, slot 1 (above MiniMap, below CameraForce)
-            panelRect.anchorMin = panelRect.anchorMax = new Vector2(0f, 0f);
-            panelRect.pivot = new Vector2(0f, 0f);
-            panelRect.anchoredPosition = new Vector2(20f, 158f);
-            // Taller than the other two cards: the status line now shows 5 rows (cycle / light / disc /
-// time / authority mode). BOTTOM-LEFT stack slot 1, 8 px below the MiniMap card.
+            // BOTTOM-RIGHT corner - MiniMap keeps bottom-LEFT (y=20) and CameraForce sits top-RIGHT,
+            // so up to two cards can be shown together without stacking onto each other.
+            panelRect.anchorMin = panelRect.anchorMax = new Vector2(1f, 0f);
+            panelRect.pivot = new Vector2(1f, 0f);
+            panelRect.anchoredPosition = new Vector2(-20f, 20f);
             // Taller than the other two cards: the status line shows 6 rows (cycle / light / disc /
-            // time / authority mode / persisted place). BOTTOM-LEFT stack slot 1.
+            // time / authority mode / persisted place).
             panelRect.sizeDelta = new Vector2(220f, 190f);
 
             MiniMap_ControlPanel_Setup.ApplyDarkGlass(panelGO);
@@ -162,7 +318,7 @@ namespace Meta.EditorTools
                 MiniMap_ControlPanel_Setup.SetField(runner, "_offButton", offBtn);
                 MiniMap_ControlPanel_Setup.SetField(runner, "_resetButton", resetBtn);
                 MiniMap_ControlPanel_Setup.SetField(runner, "_statusText", statusText);
-                MiniMap_ControlPanel_Setup.SetField(runner, "_dayNight", Object.FindFirstObjectByType<Meta_DayNightCycle>());
+                SetRealCycle(runner, root.transform);   // real rig cycle, never the runner ghost
             }
             else
             {

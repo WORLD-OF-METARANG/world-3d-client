@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,7 +16,7 @@ namespace Network_A.Auth
     [DefaultExecutionOrder(-8000)]
     public sealed class GlobalAuthManager : MonoBehaviour
     {
-        #region وضعیت‌ها و تنظیمات
+        #region ÙˆØ¶Ø¹ÛŒØªâ€ŒÙ‡Ø§ Ùˆ ØªÙ†Ø¸ÛŒÙ…Ø§Øª
 
         public enum AuthState
         {
@@ -54,6 +54,30 @@ namespace Network_A.Auth
 
         public static GlobalAuthManager Instance { get; private set; }
         public static AuthState CurrentAuthState { get; private set; } = AuthState.SignedOut;
+        private static bool devBypassActive;
+
+        public static bool IsMasterDevBypassEnabled
+        {
+            get
+            {
+                if (Instance != null) return Instance.enableDevBypass;
+                return devBypassActive;
+            }
+        }
+
+        public static bool ShouldBypassGrpcAuth => IsMasterDevBypassEnabled && Instance != null && Instance.bypassGrpcAuth;
+        public static bool ShouldBypassGrpcHealth => IsMasterDevBypassEnabled && Instance != null && Instance.bypassGrpcHealth;
+        public static bool ShouldBypassHttpHealthBlock => IsMasterDevBypassEnabled && Instance != null && Instance.bypassHttpHealthBlock;
+        public static bool ShouldBypassDedicated => IsMasterDevBypassEnabled && Instance != null && Instance.bypassDedicated;
+        public static bool ShouldBypassVoice => IsMasterDevBypassEnabled && Instance != null && Instance.bypassVoice;
+        public static bool ShouldBypassRealtime => IsMasterDevBypassEnabled && Instance != null && Instance.bypassRealtime;
+
+        public static string ResolveDevBypassAccessToken()
+        {
+            if (Instance != null && Instance.enableDevBypass) return Instance.ResolveDevAccessToken();
+            return string.Empty;
+        }
+
         public static event Action<AuthState> OnAuthStateChanged;
         public static event Action<AuthUserDto> OnLoginReady;
         public static event Action OnTokensRefreshed;
@@ -75,6 +99,25 @@ namespace Network_A.Auth
         [SerializeField] private Toggle tgl_RememberMe;
         [SerializeField] private Button btn_Log;
 
+        [Header("Dev Login Bypass")]
+        [SerializeField] private bool enableDevBypass = false;
+        [SerializeField] private string devPassword = "admin";
+
+        [Header("Dev Bypass Token (Realtime)")]
+        [SerializeField] private string devAccessToken = "dev-access-token";
+        [Tooltip("Must match server DEV_BYPASS_TOKEN when DEV_BYPASS_AUTH=1")]
+        [SerializeField] private string devRefreshToken = "dev-refresh-token";
+        [SerializeField] private string devUserId = "00000000-0000-4000-8000-000000000001";
+        [SerializeField] private string devUserName = "dev_player";
+
+        [Header("Dev Server Bypass")]
+        [SerializeField] private bool bypassGrpcAuth = true;
+        [SerializeField] private bool bypassGrpcHealth = true;
+        [SerializeField] private bool bypassHttpHealthBlock = true;
+        [SerializeField] private bool bypassDedicated = false;
+        [SerializeField] private bool bypassVoice = false;
+        [SerializeField] private bool bypassRealtime = true;
+
         [Header("Validation")]
         [SerializeField, Min(1)] private int minUsernameLength = 7;
         [SerializeField, Min(1)] private int minPasswordLength = 7;
@@ -85,18 +128,18 @@ namespace Network_A.Auth
         [SerializeField] private string avatarSelectorSceneName = "Avatar Selector";
 
         [Header("Messages")]
-        [SerializeField] private string loginProgressMessage = "در حال ورود...";
-        [SerializeField] private string loginInitProgressMessage = "در حال دریافت اطلاعات کاربر...";
-        [SerializeField] private string refreshProgressMessage = "نشست کاربری در حال تمدید است...";
-        [SerializeField] private string loginSuccessMessage = "ورود با موفقیت انجام شد.";
+        [SerializeField] private string loginProgressMessage = "Ø¯Ø± Ø­Ø§Ù„ ÙˆØ±ÙˆØ¯...";
+        [SerializeField] private string loginInitProgressMessage = "Ø¯Ø± Ø­Ø§Ù„ Ø¯Ø±ÛŒØ§ÙØª Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ú©Ø§Ø±Ø¨Ø±...";
+        [SerializeField] private string refreshProgressMessage = "Ù†Ø´Ø³Øª Ú©Ø§Ø±Ø¨Ø±ÛŒ Ø¯Ø± Ø­Ø§Ù„ ØªÙ…Ø¯ÛŒØ¯ Ø§Ø³Øª...";
+        [SerializeField] private string loginSuccessMessage = "ÙˆØ±ÙˆØ¯ Ø¨Ø§ Ù…ÙˆÙÙ‚ÛŒØª Ø§Ù†Ø¬Ø§Ù… Ø´Ø¯.";
         [SerializeField, Min(0.1f)] private float loginSuccessMessageDurationSeconds = 1.5f;
-        [SerializeField] private string noNetworkMessage = "ارتباط با سرور برقرار نیست.";
-        [SerializeField] private string manualLoginMessage = "لطفاً نام کاربری و رمز عبور را وارد کنید.";
-        [SerializeField] private string expiredSessionMessage = "نشست شما منقضی شده است. لطفاً دوباره وارد شوید.";
+        [SerializeField] private string noNetworkMessage = "Ø§Ø±ØªØ¨Ø§Ø· Ø¨Ø§ Ø³Ø±ÙˆØ± Ø¨Ø±Ù‚Ø±Ø§Ø± Ù†ÛŒØ³Øª.";
+        [SerializeField] private string manualLoginMessage = "Ù„Ø·ÙØ§Ù‹ Ù†Ø§Ù… Ú©Ø§Ø±Ø¨Ø±ÛŒ Ùˆ Ø±Ù…Ø² Ø¹Ø¨ÙˆØ± Ø±Ø§ ÙˆØ§Ø±Ø¯ Ú©Ù†ÛŒØ¯.";
+        [SerializeField] private string expiredSessionMessage = "Ù†Ø´Ø³Øª Ø´Ù…Ø§ Ù…Ù†Ù‚Ø¶ÛŒ Ø´Ø¯Ù‡ Ø§Ø³Øª. Ù„Ø·ÙØ§Ù‹ Ø¯ÙˆØ¨Ø§Ø±Ù‡ ÙˆØ§Ø±Ø¯ Ø´ÙˆÛŒØ¯.";
 
         [Header("Logout")]
-        [SerializeField] private string logoutProgressMessage = "در حال خروج از حساب کاربری...";
-        [SerializeField] private string logoutSuccessMessage = "از حساب کاربری خارج شدید.";
+        [SerializeField] private string logoutProgressMessage = "Ø¯Ø± Ø­Ø§Ù„ Ø®Ø±ÙˆØ¬ Ø§Ø² Ø­Ø³Ø§Ø¨ Ú©Ø§Ø±Ø¨Ø±ÛŒ...";
+        [SerializeField] private string logoutSuccessMessage = "Ø§Ø² Ø­Ø³Ø§Ø¨ Ú©Ø§Ø±Ø¨Ø±ÛŒ Ø®Ø§Ø±Ø¬ Ø´Ø¯ÛŒØ¯.";
         [SerializeField, Min(0.1f)] private float logoutSuccessMessageDurationSeconds = 2f;
         [SerializeField, Min(1f)] private float logoutCleanupTimeoutSeconds = 15f;
         [SerializeField] private bool loadLoginSceneAfterLogout = true;
@@ -125,9 +168,9 @@ namespace Network_A.Auth
 
         #endregion
 
-        #region چرخه حیات
+        #region Ú†Ø±Ø®Ù‡ Ø­ÛŒØ§Øª
 
-        //* این تابع نمونه اصلی مدیر ورود، تنظیمات اولیه، مقدار ذخیره‌شده و روند تمدید نشست را آماده می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù†Ù…ÙˆÙ†Ù‡ Ø§ØµÙ„ÛŒ Ù…Ø¯ÛŒØ± ÙˆØ±ÙˆØ¯ØŒ ØªÙ†Ø¸ÛŒÙ…Ø§Øª Ø§ÙˆÙ„ÛŒÙ‡ØŒ Ù…Ù‚Ø¯Ø§Ø± Ø°Ø®ÛŒØ±Ù‡â€ŒØ´Ø¯Ù‡ Ùˆ Ø±ÙˆÙ†Ø¯ ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³Øª Ø±Ø§ Ø¢Ù…Ø§Ø¯Ù‡ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private void Awake()
         {
             if (Instance != null && Instance != this)
@@ -138,6 +181,11 @@ namespace Network_A.Auth
             }
 
             Instance = this;
+            devBypassActive = enableDevBypass;
+            if (enableDevBypass)
+            {
+                Debug.Log("[DevServerBypass] master=On | bypassGrpcAuth=" + bypassGrpcAuth + " | bypassGrpcHealth=" + bypassGrpcHealth + " | bypassHttpHealthBlock=" + bypassHttpHealthBlock + " | bypassDedicated=" + bypassDedicated + " | bypassVoice=" + bypassVoice + " | bypassRealtime=" + bypassRealtime);
+            }
             DontDestroyOnLoad(gameObject);
             lifecycleCts = new CancellationTokenSource();
             rememberMeEnabled = PlayerPrefs.HasKey(RememberMeKey) ? PlayerPrefs.GetInt(RememberMeKey, 0) == 1 : rememberMeDefaultValue;
@@ -152,7 +200,7 @@ namespace Network_A.Auth
 
             if (tgl_RememberMe != null) tgl_RememberMe.SetIsOnWithoutNotify(rememberMeEnabled);
             if (pnl_Login != null) pnl_Login.SetActive(false);
-            if (!HasValidLoginUi()) NetworkFileLogger.Error("GLOBAL_AUTH_UI", "مراجع رابط ورود سراسری در بازرس کامل تنظیم نشده‌اند.");
+            if (!HasValidLoginUi()) NetworkFileLogger.Error("GLOBAL_AUTH_UI", "Ù…Ø±Ø§Ø¬Ø¹ Ø±Ø§Ø¨Ø· ÙˆØ±ÙˆØ¯ Ø³Ø±Ø§Ø³Ø±ÛŒ Ø¯Ø± Ø¨Ø§Ø²Ø±Ø³ Ú©Ø§Ù…Ù„ ØªÙ†Ø¸ÛŒÙ… Ù†Ø´Ø¯Ù‡â€ŒØ§Ù†Ø¯.");
 
             GlobalMessageManager.EnsureInstance();
 
@@ -164,14 +212,14 @@ namespace Network_A.Auth
             NetworkFileLogger.Info("GLOBAL_AUTH", "Awake ready | rememberMe=" + rememberMeEnabled + " | access=" + !string.IsNullOrEmpty(SecureTokenStorage.GetAccessToken()) + " | refresh=" + !string.IsNullOrEmpty(SecureTokenStorage.GetRefreshToken()) + " | transport=" + ServerConfig.CurrentTransportKind + " | endpoint=" + ServerConfig.CurrentEndpoint);
         }
 
-        //* این تابع در آغاز صحنه، وضعیت شبکه را بررسی می‌کند و بر اساس مقدار ذخیره‌شده ورود خودکار یا ورود دستی را آغاز می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø¯Ø± Ø¢ØºØ§Ø² ØµØ­Ù†Ù‡ØŒ ÙˆØ¶Ø¹ÛŒØª Ø´Ø¨Ú©Ù‡ Ø±Ø§ Ø¨Ø±Ø±Ø³ÛŒ Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ø¨Ø± Ø§Ø³Ø§Ø³ Ù…Ù‚Ø¯Ø§Ø± Ø°Ø®ÛŒØ±Ù‡â€ŒØ´Ø¯Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø± ÛŒØ§ ÙˆØ±ÙˆØ¯ Ø¯Ø³ØªÛŒ Ø±Ø§ Ø¢ØºØ§Ø² Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private async void Start()
         {
             if (Instance != this) return;
 
             try
             {
-                bool networkReady = StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.IsOnline;
+                bool networkReady = GlobalAuthManager.IsMasterDevBypassEnabled || (StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.IsOnline);
 
                 if (!networkReady)
                 {
@@ -179,7 +227,7 @@ namespace Network_A.Auth
 
                     if (StartupNetworkSceneRouter.Instance == null)
                     {
-                        GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ارتباط شبکه", noNetworkMessage,
+                        GlobalMessageManager.ShowWarning(AuthErrorMessageId, "Ø§Ø±ØªØ¨Ø§Ø· Ø´Ø¨Ú©Ù‡", noNetworkMessage,
                      "StartupNetworkSceneRouter is not available.", 0f, GlobalMessageManager.MessageSource.Authentication);
                     }
 
@@ -201,11 +249,11 @@ namespace Network_A.Auth
             catch (Exception ex)
             {
                 NetworkFileLogger.Exception("GLOBAL_AUTH_START", ex);
-                GlobalMessageManager.ShowError(AuthErrorMessageId, "خطای ورود", "راه‌اندازی ورود انجام نشد.", ex.ToString(), 0f, true, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowError(AuthErrorMessageId, "Ø®Ø·Ø§ÛŒ ÙˆØ±ÙˆØ¯", "Ø±Ø§Ù‡â€ŒØ§Ù†Ø¯Ø§Ø²ÛŒ ÙˆØ±ÙˆØ¯ Ø§Ù†Ø¬Ø§Ù… Ù†Ø´Ø¯.", ex.ToString(), 0f, true, GlobalMessageManager.MessageSource.Authentication);
             }
         }
 
-        //* این تابع هنگام نابودی مدیر ورود، شنونده‌ها، رویدادها و منابع لغو عملیات را آزاد می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù‡Ù†Ú¯Ø§Ù… Ù†Ø§Ø¨ÙˆØ¯ÛŒ Ù…Ø¯ÛŒØ± ÙˆØ±ÙˆØ¯ØŒ Ø´Ù†ÙˆÙ†Ø¯Ù‡â€ŒÙ‡Ø§ØŒ Ø±ÙˆÛŒØ¯Ø§Ø¯Ù‡Ø§ Ùˆ Ù…Ù†Ø§Ø¨Ø¹ Ù„ØºÙˆ Ø¹Ù…Ù„ÛŒØ§Øª Ø±Ø§ Ø¢Ø²Ø§Ø¯ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private void OnDestroy()
         {
             if (Instance != this) return;
@@ -229,16 +277,23 @@ namespace Network_A.Auth
 
         #endregion
 
-        #region ورود و دریافت کاربر
+        #region ÙˆØ±ÙˆØ¯ Ùˆ Ø¯Ø±ÛŒØ§ÙØª Ú©Ø§Ø±Ø¨Ø±
 
-        //* این تابع اطلاعات رابط ورود سراسری را می‌خواند و عملیات ورود دستی را اجرا می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ø±Ø§Ø¨Ø· ÙˆØ±ÙˆØ¯ Ø³Ø±Ø§Ø³Ø±ÛŒ Ø±Ø§ Ù…ÛŒâ€ŒØ®ÙˆØ§Ù†Ø¯ Ùˆ Ø¹Ù…Ù„ÛŒØ§Øª ÙˆØ±ÙˆØ¯ Ø¯Ø³ØªÛŒ Ø±Ø§ Ø§Ø¬Ø±Ø§ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         public async void Login()
         {
             if (logoutRunning) return;
 
             if (!HasValidLoginUi())
             {
-                GlobalMessageManager.ShowError(AuthErrorMessageId, "خطای رابط ورود", "مراجع رابط ورود سراسری در بازرس کامل تنظیم نشده‌اند.", string.Empty, 0f, true, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowError(AuthErrorMessageId, "Ø®Ø·Ø§ÛŒ Ø±Ø§Ø¨Ø· ÙˆØ±ÙˆØ¯", "Ù…Ø±Ø§Ø¬Ø¹ Ø±Ø§Ø¨Ø· ÙˆØ±ÙˆØ¯ Ø³Ø±Ø§Ø³Ø±ÛŒ Ø¯Ø± Ø¨Ø§Ø²Ø±Ø³ Ú©Ø§Ù…Ù„ ØªÙ†Ø¸ÛŒÙ… Ù†Ø´Ø¯Ù‡â€ŒØ§Ù†Ø¯.", string.Empty, 0f, true, GlobalMessageManager.MessageSource.Authentication);
+                return;
+            }
+
+            if (GlobalAuthManager.ShouldBypassGrpcAuth && IsDevBypassPasswordValid())
+            {
+                Debug.Log("[DevLoginBypass] used");
+                await CompleteDevLoginBypassAsync(in_Log_UserName != null ? in_Log_UserName.text.Trim() : string.Empty);
                 return;
             }
 
@@ -255,7 +310,7 @@ namespace Network_A.Auth
             {
                 NetworkFileLogger.Exception("GLOBAL_AUTH_LOGIN_BUTTON", ex);
                 RequestManualLogin(ex.Message);
-                GlobalMessageManager.ShowError(AuthErrorMessageId, "خطای ورود", "ورود انجام نشد. دوباره تلاش کنید.", ex.ToString(), 0f, false, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowError(AuthErrorMessageId, "Ø®Ø·Ø§ÛŒ ÙˆØ±ÙˆØ¯", "ÙˆØ±ÙˆØ¯ Ø§Ù†Ø¬Ø§Ù… Ù†Ø´Ø¯. Ø¯ÙˆØ¨Ø§Ø±Ù‡ ØªÙ„Ø§Ø´ Ú©Ù†ÛŒØ¯.", ex.ToString(), 0f, false, GlobalMessageManager.MessageSource.Authentication);
             }
             finally
             {
@@ -263,7 +318,97 @@ namespace Network_A.Auth
             }
         }
 
-        //* این تابع ورود دستی را با اطلاعات دریافت‌شده از رابط همان صحنه انجام می‌دهد و پس از موفقیت اطلاعات کاربر را دریافت می‌کند.
+        private bool IsDevBypassPasswordValid()
+        {
+            if (!enableDevBypass || string.IsNullOrEmpty(devPassword)) return false;
+            if (in_Log_Pass == null) return false;
+            return string.Equals(in_Log_Pass.text.Trim(), devPassword, StringComparison.Ordinal);
+        }
+
+        private string ResolveDevAccessToken()
+        {
+            if (!enableDevBypass) return string.Empty;
+            string token = (devAccessToken ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(token)) token = "dev-access-token";
+            return token;
+        }
+
+        private string ResolveDevRefreshToken()
+        {
+            if (!enableDevBypass) return null;
+            string token = (devRefreshToken ?? string.Empty).Trim();
+            return string.IsNullOrEmpty(token) ? null : token;
+        }
+
+        private string ResolveDevUserId()
+        {
+            if (!enableDevBypass) return "dev-bypass";
+            string id = (devUserId ?? string.Empty).Trim();
+            return string.IsNullOrEmpty(id) ? "dev-bypass" : id;
+        }
+
+        private string ResolveDevUserName(string fallbackUsername)
+        {
+            if (!enableDevBypass) return fallbackUsername;
+            string name = (devUserName ?? string.Empty).Trim();
+            return string.IsNullOrEmpty(name) ? fallbackUsername : name;
+        }
+
+        private async Task CompleteDevLoginBypassAsync(string username)
+        {
+            if (string.IsNullOrEmpty(username)) username = "admin";
+            string userId = ResolveDevUserId();
+            string userName = ResolveDevUserName(username);
+            AuthUserDto devUser = new AuthUserDto { id = userId, emailOrUsername = userName, createdAtUnix = 0 };
+
+            SetRememberMe(tgl_RememberMe != null && tgl_RememberMe.isOn);
+            isLogin = true;
+            CurrentUser = devUser;
+            lastRefreshFailureReason = AuthFailureReason.None;
+            lastRefreshFailureDetails = string.Empty;
+            CancelTransientLoginRetry("dev_login_bypass");
+
+            string accessToken = ResolveDevAccessToken();
+            string refreshToken = ResolveDevRefreshToken();
+            SecureTokenStorage.SaveTokens(accessToken, refreshToken);
+            Debug.Log("[DevBypass] Realtime access token forced for server DEV_BYPASS_AUTH (token length=" + accessToken.Length + ")");
+
+            SetAuthState(AuthState.Authenticated, "dev_login_bypass");
+            NetworkFileLogger.Auth("GLOBAL_LOGIN_INIT_SUCCESS", true, "dev login bypass", username, true, true);
+
+            GlobalMessageManager.ClearNetworkMessages();
+            GlobalMessageManager.ClearFromSource(GlobalMessageManager.MessageSource.Authentication);
+            GlobalMessageManager.ShowSuccess(LoginResultMessageId, "Dev Login Bypass", loginSuccessMessage, "userId=" + userId + " | username=" + userName, Mathf.Max(0.1f, loginSuccessMessageDurationSeconds), GlobalMessageManager.MessageSource.Authentication);
+
+            Action<AuthUserDto> handler = OnLoginReady;
+            if (handler != null)
+            {
+                try
+                {
+                    handler(CurrentUser);
+                }
+                catch (Exception ex)
+                {
+                    NetworkFileLogger.Exception("GLOBAL_LOGIN_READY_EVENT", ex);
+                }
+            }
+
+            Scene activeScene = SceneManager.GetActiveScene();
+            if (loadAvatarSelectorAfterLoginInit && string.Equals(activeScene.name, loginSceneName, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(avatarSelectorSceneName))
+            {
+                AsyncOperation loadOperation = SceneManager.LoadSceneAsync(avatarSelectorSceneName, LoadSceneMode.Single);
+
+                if (loadOperation == null) throw new InvalidOperationException("Avatar Selector scene load operation is null.");
+
+                while (!loadOperation.isDone)
+                {
+                    lifecycleCts.Token.ThrowIfCancellationRequested();
+                    await Task.Yield();
+                }
+            }
+        }
+
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ ÙˆØ±ÙˆØ¯ Ø¯Ø³ØªÛŒ Ø±Ø§ Ø¨Ø§ Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ø¯Ø±ÛŒØ§ÙØªâ€ŒØ´Ø¯Ù‡ Ø§Ø² Ø±Ø§Ø¨Ø· Ù‡Ù…Ø§Ù† ØµØ­Ù†Ù‡ Ø§Ù†Ø¬Ø§Ù… Ù…ÛŒâ€ŒØ¯Ù‡Ø¯ Ùˆ Ù¾Ø³ Ø§Ø² Ù…ÙˆÙÙ‚ÛŒØª Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ú©Ø§Ø±Ø¨Ø± Ø±Ø§ Ø¯Ø±ÛŒØ§ÙØª Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         public async Task<bool> LoginAsync(string username, string password, bool rememberMe)
         {
             if (authOperationRunning || logoutRunning) return false;
@@ -274,13 +419,13 @@ namespace Network_A.Auth
 
             if (username.Length < minUsernameLength)
             {
-                GlobalMessageManager.ShowWarning(AuthErrorMessageId, "اطلاعات ورود", "نام کاربری باید حداقل " + minUsernameLength + " کاراکتر باشد.", string.Empty, 4f, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowWarning(AuthErrorMessageId, "Ø§Ø·Ù„Ø§Ø¹Ø§Øª ÙˆØ±ÙˆØ¯", "Ù†Ø§Ù… Ú©Ø§Ø±Ø¨Ø±ÛŒ Ø¨Ø§ÛŒØ¯ Ø­Ø¯Ø§Ù‚Ù„ " + minUsernameLength + " Ú©Ø§Ø±Ø§Ú©ØªØ± Ø¨Ø§Ø´Ø¯.", string.Empty, 4f, GlobalMessageManager.MessageSource.Authentication);
                 return false;
             }
 
             if (password.Length < minPasswordLength)
             {
-                GlobalMessageManager.ShowWarning(AuthErrorMessageId, "اطلاعات ورود", "رمز عبور باید حداقل " + minPasswordLength + " کاراکتر باشد.", string.Empty, 4f, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowWarning(AuthErrorMessageId, "Ø§Ø·Ù„Ø§Ø¹Ø§Øª ÙˆØ±ÙˆØ¯", "Ø±Ù…Ø² Ø¹Ø¨ÙˆØ± Ø¨Ø§ÛŒØ¯ Ø­Ø¯Ø§Ù‚Ù„ " + minPasswordLength + " Ú©Ø§Ø±Ø§Ú©ØªØ± Ø¨Ø§Ø´Ø¯.", string.Empty, 4f, GlobalMessageManager.MessageSource.Authentication);
                 return false;
             }
 
@@ -293,13 +438,13 @@ namespace Network_A.Auth
                 if (!networkReady)
                 {
                     SetAuthState(AuthState.WaitingForNetwork, "manual_login_network_not_ready");
-                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ارتباط شبکه", noNetworkMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
+                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "Ø§Ø±ØªØ¨Ø§Ø· Ø´Ø¨Ú©Ù‡", noNetworkMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
                     return false;
                 }
 
                 authOperationRunning = true;
                 SetAuthState(AuthState.LoggingIn, "manual_login_started");
-                GlobalMessageManager.ShowInfo(LoginProgressMessageId, "ورود به حساب", loginProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowInfo(LoginProgressMessageId, "ÙˆØ±ÙˆØ¯ Ø¨Ù‡ Ø­Ø³Ø§Ø¨", loginProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
 
                 ApiResult<AuthResponseDto> result = await AuthService.LoginAsync(username, password, lifecycleCts.Token);
                 bool resultIsValid = result != null && result.IsSuccess && result.Data != null && result.Data.success && !string.IsNullOrWhiteSpace(result.Data.accessToken);
@@ -311,9 +456,9 @@ namespace Network_A.Auth
                     if (reason == AuthFailureReason.NetworkUnavailable || reason == AuthFailureReason.ServerUnavailable || reason == AuthFailureReason.Timeout) SetAuthState(AuthState.WaitingForNetwork, error);
                     else SetAuthState(AuthState.ManualLoginRequired, error);
 
-                    string userMessage = reason == AuthFailureReason.NetworkUnavailable || reason == AuthFailureReason.ServerUnavailable || reason == AuthFailureReason.Timeout ? noNetworkMessage : error.IndexOf("INVALID_CREDENTIALS", StringComparison.OrdinalIgnoreCase) >= 0 ? "نام کاربری یا رمز عبور اشتباه است." : "ورود انجام نشد. دوباره تلاش کنید.";
+                    string userMessage = reason == AuthFailureReason.NetworkUnavailable || reason == AuthFailureReason.ServerUnavailable || reason == AuthFailureReason.Timeout ? noNetworkMessage : error.IndexOf("INVALID_CREDENTIALS", StringComparison.OrdinalIgnoreCase) >= 0 ? "Ù†Ø§Ù… Ú©Ø§Ø±Ø¨Ø±ÛŒ ÛŒØ§ Ø±Ù…Ø² Ø¹Ø¨ÙˆØ± Ø§Ø´ØªØ¨Ø§Ù‡ Ø§Ø³Øª." : "ÙˆØ±ÙˆØ¯ Ø§Ù†Ø¬Ø§Ù… Ù†Ø´Ø¯. Ø¯ÙˆØ¨Ø§Ø±Ù‡ ØªÙ„Ø§Ø´ Ú©Ù†ÛŒØ¯.";
                     if (StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.IsOnline) GlobalMessageManager.ClearNetworkMessages();
-                    GlobalMessageManager.ShowError(AuthErrorMessageId, "ورود ناموفق", userMessage, "status=" + (result != null ? result.StatusCode : 0) + " | error=" + error, 0f, false, GlobalMessageManager.MessageSource.Authentication);
+                    GlobalMessageManager.ShowError(AuthErrorMessageId, "ÙˆØ±ÙˆØ¯ Ù†Ø§Ù…ÙˆÙÙ‚", userMessage, "status=" + (result != null ? result.StatusCode : 0) + " | error=" + error, 0f, false, GlobalMessageManager.MessageSource.Authentication);
                     NetworkFileLogger.Auth("GLOBAL_LOGIN_FAILED", false, error, username, !string.IsNullOrEmpty(SecureTokenStorage.GetAccessToken()), !string.IsNullOrEmpty(SecureTokenStorage.GetRefreshToken()));
                     return false;
                 }
@@ -331,7 +476,7 @@ namespace Network_A.Auth
                 RequestManualLogin(ex.Message);
                 NetworkFileLogger.Exception("GLOBAL_AUTH_LOGIN", ex);
                 if (StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.IsOnline) GlobalMessageManager.ClearNetworkMessages();
-                GlobalMessageManager.ShowError(AuthErrorMessageId, "خطای ورود", "ورود انجام نشد. دوباره تلاش کنید.", ex.ToString(), 0f, false, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowError(AuthErrorMessageId, "Ø®Ø·Ø§ÛŒ ÙˆØ±ÙˆØ¯", "ÙˆØ±ÙˆØ¯ Ø§Ù†Ø¬Ø§Ù… Ù†Ø´Ø¯. Ø¯ÙˆØ¨Ø§Ø±Ù‡ ØªÙ„Ø§Ø´ Ú©Ù†ÛŒØ¯.", ex.ToString(), 0f, false, GlobalMessageManager.MessageSource.Authentication);
             }
             finally
             {
@@ -345,7 +490,7 @@ namespace Network_A.Auth
             return isLogin && CurrentUser != null;
         }
 
-        //* این تابع اطلاعات کاربر را دریافت می‌کند و در صورت منقضی‌شدن نشست، یک بار نشست را تمدید و درخواست را تکرار می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ú©Ø§Ø±Ø¨Ø± Ø±Ø§ Ø¯Ø±ÛŒØ§ÙØª Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ø¯Ø± ØµÙˆØ±Øª Ù…Ù†Ù‚Ø¶ÛŒâ€ŒØ´Ø¯Ù† Ù†Ø´Ø³ØªØŒ ÛŒÚ© Ø¨Ø§Ø± Ù†Ø´Ø³Øª Ø±Ø§ ØªÙ…Ø¯ÛŒØ¯ Ùˆ Ø¯Ø±Ø®ÙˆØ§Ø³Øª Ø±Ø§ ØªÚ©Ø±Ø§Ø± Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         public async Task Login_Init(bool manualLoginCompleted = false)
         {
             if (authOperationRunning || logoutRunning) return;
@@ -361,11 +506,11 @@ namespace Network_A.Auth
                 {
                     RequestManualLogin("remember_me_disabled");
                     GlobalMessageManager.ClearNetworkMessages();
-                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ورود لازم است", manualLoginMessage, "Remember Me is disabled.", 0f, GlobalMessageManager.MessageSource.Authentication);
+                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ÙˆØ±ÙˆØ¯ Ù„Ø§Ø²Ù… Ø§Ø³Øª", manualLoginMessage, "Remember Me is disabled.", 0f, GlobalMessageManager.MessageSource.Authentication);
                     return;
                 }
 
-                bool networkReady = StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.IsOnline;
+                bool networkReady = GlobalAuthManager.IsMasterDevBypassEnabled || (StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.IsOnline);
 
                 if (!networkReady)
                 {
@@ -377,12 +522,12 @@ namespace Network_A.Auth
                 {
                     RequestManualLogin("local_tokens_are_empty");
                     GlobalMessageManager.ClearNetworkMessages();
-                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ورود لازم است", manualLoginMessage, "Access token and refresh token are empty.", 0f, GlobalMessageManager.MessageSource.Authentication);
+                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ÙˆØ±ÙˆØ¯ Ù„Ø§Ø²Ù… Ø§Ø³Øª", manualLoginMessage, "Access token and refresh token are empty.", 0f, GlobalMessageManager.MessageSource.Authentication);
                     return;
                 }
 
                 SetAuthState(AuthState.FetchingUser, "login_init_started");
-                GlobalMessageManager.ShowInfo(LoginProgressMessageId, "دریافت اطلاعات کاربر", loginInitProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowInfo(LoginProgressMessageId, "Ø¯Ø±ÛŒØ§ÙØª Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ú©Ø§Ø±Ø¨Ø±", loginInitProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
 
                 ApiResult<GetUserDataResponseDto> result = await AuthService.GetCurrentUserAsync(lifecycleCts.Token);
 
@@ -405,6 +550,11 @@ namespace Network_A.Auth
 
                 bool userResultIsValid = result != null && result.IsSuccess && result.Data != null && result.Data.success && result.Data.user != null;
 
+                if (!userResultIsValid && GlobalAuthManager.IsMasterDevBypassEnabled)
+                {
+                    return;
+                }
+
                 if (!userResultIsValid)
                 {
                     string error = result != null ? (result.ErrorMessage ?? string.Empty) + " | " + (result.RawBody ?? string.Empty) : "GetUserData result is null.";
@@ -418,7 +568,7 @@ namespace Network_A.Auth
                         SetAuthState(AuthState.WaitingForNetwork, error);
 
                         if (rememberMeEnabled) ScheduleTransientLoginRetry(error);
-                        if (StartupNetworkSceneRouter.Instance == null) { GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ارتباط شبکه", noNetworkMessage, error, 0f, GlobalMessageManager.MessageSource.Authentication); }
+                        if (StartupNetworkSceneRouter.Instance == null) { GlobalMessageManager.ShowWarning(AuthErrorMessageId, "Ø§Ø±ØªØ¨Ø§Ø· Ø´Ø¨Ú©Ù‡", noNetworkMessage, error, 0f, GlobalMessageManager.MessageSource.Authentication); }
 
                         return;
                     }
@@ -429,7 +579,7 @@ namespace Network_A.Auth
                     CurrentUser = null;
                     RequestManualLogin(error);
                     GlobalMessageManager.ClearNetworkMessages();
-                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ورود دوباره لازم است", expiredSessionMessage, error, 0f, GlobalMessageManager.MessageSource.Authentication);
+                    GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ÙˆØ±ÙˆØ¯ Ø¯ÙˆØ¨Ø§Ø±Ù‡ Ù„Ø§Ø²Ù… Ø§Ø³Øª", expiredSessionMessage, error, 0f, GlobalMessageManager.MessageSource.Authentication);
                     return;
                 }
 
@@ -448,7 +598,7 @@ namespace Network_A.Auth
 
                 GlobalMessageManager.ClearNetworkMessages();
                 GlobalMessageManager.ClearFromSource(GlobalMessageManager.MessageSource.Authentication);
-                GlobalMessageManager.ShowSuccess(LoginResultMessageId, "ورود موفق", loginSuccessMessage, "userId=" + CurrentUser.id + " | username=" + CurrentUser.emailOrUsername, Mathf.Max(0.1f, loginSuccessMessageDurationSeconds), GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowSuccess(LoginResultMessageId, "ÙˆØ±ÙˆØ¯ Ù…ÙˆÙÙ‚", loginSuccessMessage, "userId=" + CurrentUser.id + " | username=" + CurrentUser.emailOrUsername, Mathf.Max(0.1f, loginSuccessMessageDurationSeconds), GlobalMessageManager.MessageSource.Authentication);
 
                 NetworkFileLogger.Auth("GLOBAL_LOGIN_INIT_SUCCESS", true, result.Data.message, CurrentUser.emailOrUsername, !string.IsNullOrEmpty(SecureTokenStorage.GetAccessToken()), !string.IsNullOrEmpty(SecureTokenStorage.GetRefreshToken()));
 
@@ -500,7 +650,7 @@ namespace Network_A.Auth
                 CurrentUser = null;
                 RequestManualLogin(ex.Message);
                 if (StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.IsOnline) GlobalMessageManager.ClearNetworkMessages();
-                GlobalMessageManager.ShowError(AuthErrorMessageId, "خطای ورود", "دریافت اطلاعات کاربر انجام نشد.", ex.ToString(), 0f, false, GlobalMessageManager.MessageSource.Authentication);
+                GlobalMessageManager.ShowError(AuthErrorMessageId, "Ø®Ø·Ø§ÛŒ ÙˆØ±ÙˆØ¯", "Ø¯Ø±ÛŒØ§ÙØª Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ú©Ø§Ø±Ø¨Ø± Ø§Ù†Ø¬Ø§Ù… Ù†Ø´Ø¯.", ex.ToString(), 0f, false, GlobalMessageManager.MessageSource.Authentication);
             }
             finally
             {
@@ -512,9 +662,9 @@ namespace Network_A.Auth
 
         #endregion
 
-        #region تنظیم مرا به خاطر بسپار و خروج رسمی
+        #region ØªÙ†Ø¸ÛŒÙ… Ù…Ø±Ø§ Ø¨Ù‡ Ø®Ø§Ø·Ø± Ø¨Ø³Ù¾Ø§Ø± Ùˆ Ø®Ø±ÙˆØ¬ Ø±Ø³Ù…ÛŒ
 
-        //* این تابع مقدار «مرا به خاطر بسپار» را بدون پایان‌دادن نشست فعلی تغییر می‌دهد و در حافظه محلی ذخیره می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù…Ù‚Ø¯Ø§Ø± Â«Ù…Ø±Ø§ Ø¨Ù‡ Ø®Ø§Ø·Ø± Ø¨Ø³Ù¾Ø§Ø±Â» Ø±Ø§ Ø¨Ø¯ÙˆÙ† Ù¾Ø§ÛŒØ§Ù†â€ŒØ¯Ø§Ø¯Ù† Ù†Ø´Ø³Øª ÙØ¹Ù„ÛŒ ØªØºÛŒÛŒØ± Ù…ÛŒâ€ŒØ¯Ù‡Ø¯ Ùˆ Ø¯Ø± Ø­Ø§ÙØ¸Ù‡ Ù…Ø­Ù„ÛŒ Ø°Ø®ÛŒØ±Ù‡ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         public void SetRememberMe(bool enabled)
         {
             bool changed = rememberMeEnabled != enabled;
@@ -545,7 +695,7 @@ namespace Network_A.Auth
             }
         }
 
-        //* این تابع برای اتصال مستقیم دکمه خروج در بازرس استفاده می‌شود و مسیر غیرهم‌زمان رابط را به خروج رسمی وصل می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø¨Ø±Ø§ÛŒ Ø§ØªØµØ§Ù„ Ù…Ø³ØªÙ‚ÛŒÙ… Ø¯Ú©Ù…Ù‡ Ø®Ø±ÙˆØ¬ Ø¯Ø± Ø¨Ø§Ø²Ø±Ø³ Ø§Ø³ØªÙØ§Ø¯Ù‡ Ù…ÛŒâ€ŒØ´ÙˆØ¯ Ùˆ Ù…Ø³ÛŒØ± ØºÛŒØ±Ù‡Ù…â€ŒØ²Ù…Ø§Ù† Ø±Ø§Ø¨Ø· Ø±Ø§ Ø¨Ù‡ Ø®Ø±ÙˆØ¬ Ø±Ø³Ù…ÛŒ ÙˆØµÙ„ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         public async void Logout()
         {
             try
@@ -558,7 +708,7 @@ namespace Network_A.Auth
             }
         }
 
-        //* این تابع خروج رسمی را آغاز می‌کند، فرصت پاک‌سازی شبکه را می‌دهد و حتی در صورت خطای شبکه نشست محلی را به‌طور قطعی پاک می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø®Ø±ÙˆØ¬ Ø±Ø³Ù…ÛŒ Ø±Ø§ Ø¢ØºØ§Ø² Ù…ÛŒâ€ŒÚ©Ù†Ø¯ØŒ ÙØ±ØµØª Ù¾Ø§Ú©â€ŒØ³Ø§Ø²ÛŒ Ø´Ø¨Ú©Ù‡ Ø±Ø§ Ù…ÛŒâ€ŒØ¯Ù‡Ø¯ Ùˆ Ø­ØªÛŒ Ø¯Ø± ØµÙˆØ±Øª Ø®Ø·Ø§ÛŒ Ø´Ø¨Ú©Ù‡ Ù†Ø´Ø³Øª Ù…Ø­Ù„ÛŒ Ø±Ø§ Ø¨Ù‡â€ŒØ·ÙˆØ± Ù‚Ø·Ø¹ÛŒ Ù¾Ø§Ú© Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         public async Task LogoutAsync()
         {
             if (logoutRunning) return;
@@ -567,7 +717,7 @@ namespace Network_A.Auth
             CancelTransientLoginRetry("official_logout_started");
             SetAuthState(AuthState.SigningOut, "official_logout_started");
             GlobalMessageManager.ClearFromSource(GlobalMessageManager.MessageSource.Authentication);
-            GlobalMessageManager.ShowInfo(LogoutProgressMessageId, "خروج از حساب", logoutProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
+            GlobalMessageManager.ShowInfo(LogoutProgressMessageId, "Ø®Ø±ÙˆØ¬ Ø§Ø² Ø­Ø³Ø§Ø¨", logoutProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
             InvokeSimpleEvent(OnLogoutStarted, "GLOBAL_AUTH_LOGOUT_STARTED_EVENT");
 
             try
@@ -599,7 +749,7 @@ namespace Network_A.Auth
 
                 GlobalMessageManager.ShowSuccess(
                     LogoutResultMessageId,
-                    "خروج انجام شد",
+                    "Ø®Ø±ÙˆØ¬ Ø§Ù†Ø¬Ø§Ù… Ø´Ø¯",
                     logoutSuccessMessage,
                     string.Empty,
                     Mathf.Max(0.1f, logoutSuccessMessageDurationSeconds),
@@ -615,7 +765,7 @@ namespace Network_A.Auth
             await LoadLoginSceneAfterLogoutAsync();
         }
 
-        //* این تابع تمام درخواست‌کننده‌های پاک‌سازی Realtime، روم و Game Server را با مهلت محدود اجرا می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ ØªÙ…Ø§Ù… Ø¯Ø±Ø®ÙˆØ§Ø³Øªâ€ŒÚ©Ù†Ù†Ø¯Ù‡â€ŒÙ‡Ø§ÛŒ Ù¾Ø§Ú©â€ŒØ³Ø§Ø²ÛŒ RealtimeØŒ Ø±ÙˆÙ… Ùˆ Game Server Ø±Ø§ Ø¨Ø§ Ù…Ù‡Ù„Øª Ù…Ø­Ø¯ÙˆØ¯ Ø§Ø¬Ø±Ø§ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private async Task RunLogoutCleanupHandlersAsync()
         {
             Func<CancellationToken, Task> handler = OnLogoutCleanupRequested;
@@ -649,7 +799,7 @@ namespace Network_A.Auth
             }
         }
 
-        //* این تابع پس از پاک‌شدن نشست، در صورت نیاز صحنه ورود را بارگذاری می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù¾Ø³ Ø§Ø² Ù¾Ø§Ú©â€ŒØ´Ø¯Ù† Ù†Ø´Ø³ØªØŒ Ø¯Ø± ØµÙˆØ±Øª Ù†ÛŒØ§Ø² ØµØ­Ù†Ù‡ ÙˆØ±ÙˆØ¯ Ø±Ø§ Ø¨Ø§Ø±Ú¯Ø°Ø§Ø±ÛŒ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private async Task LoadLoginSceneAfterLogoutAsync()
         {
             if (!loadLoginSceneAfterLogout || string.IsNullOrWhiteSpace(loginSceneName)) return;
@@ -672,7 +822,7 @@ namespace Network_A.Auth
             }
         }
 
-        //* این تابع رویدادهای ساده خروج را برای هر شنونده جداگانه و ایمن اجرا می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø±ÙˆÛŒØ¯Ø§Ø¯Ù‡Ø§ÛŒ Ø³Ø§Ø¯Ù‡ Ø®Ø±ÙˆØ¬ Ø±Ø§ Ø¨Ø±Ø§ÛŒ Ù‡Ø± Ø´Ù†ÙˆÙ†Ø¯Ù‡ Ø¬Ø¯Ø§Ú¯Ø§Ù†Ù‡ Ùˆ Ø§ÛŒÙ…Ù† Ø§Ø¬Ø±Ø§ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private static void InvokeSimpleEvent(Action handler, string logTag)
         {
             if (handler == null) return;
@@ -692,17 +842,23 @@ namespace Network_A.Auth
 
         #endregion
 
-        #region تمدید نشست و بازیابی ورود
+        #region ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³Øª Ùˆ Ø¨Ø§Ø²ÛŒØ§Ø¨ÛŒ ÙˆØ±ÙˆØ¯
 
-        //* این تابع همه درخواست‌های هم‌زمان تمدید نشست را به مسیر مشترک می‌فرستد تا فقط یک درخواست واقعی اجرا شود.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù‡Ù…Ù‡ Ø¯Ø±Ø®ÙˆØ§Ø³Øªâ€ŒÙ‡Ø§ÛŒ Ù‡Ù…â€ŒØ²Ù…Ø§Ù† ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³Øª Ø±Ø§ Ø¨Ù‡ Ù…Ø³ÛŒØ± Ù…Ø´ØªØ±Ú© Ù…ÛŒâ€ŒÙØ±Ø³ØªØ¯ ØªØ§ ÙÙ‚Ø· ÛŒÚ© Ø¯Ø±Ø®ÙˆØ§Ø³Øª ÙˆØ§Ù‚Ø¹ÛŒ Ø§Ø¬Ø±Ø§ Ø´ÙˆØ¯.
         public Task<bool> Refresh()
         {
             return AuthRefreshManager.Refresh();
         }
 
-        //* این تابع درخواست واقعی تمدید نشست را با روش ارتباطی مناسب اجرا می‌کند و نتیجه را برای ذخیره‌سازی آماده می‌سازد.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø¯Ø±Ø®ÙˆØ§Ø³Øª ÙˆØ§Ù‚Ø¹ÛŒ ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³Øª Ø±Ø§ Ø¨Ø§ Ø±ÙˆØ´ Ø§Ø±ØªØ¨Ø§Ø·ÛŒ Ù…Ù†Ø§Ø³Ø¨ Ø§Ø¬Ø±Ø§ Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ù†ØªÛŒØ¬Ù‡ Ø±Ø§ Ø¨Ø±Ø§ÛŒ Ø°Ø®ÛŒØ±Ù‡â€ŒØ³Ø§Ø²ÛŒ Ø¢Ù…Ø§Ø¯Ù‡ Ù…ÛŒâ€ŒØ³Ø§Ø²Ø¯.
         private async Task<bool> RefreshInternalAsync()
         {
+            if (GlobalAuthManager.IsMasterDevBypassEnabled)
+            {
+                Debug.Log("[DevLoginBypass] Refresh skipped: dev bypass session is active; keeping existing tokens.");
+                return true;
+            }
+
             lastRefreshFailureReason = AuthFailureReason.None;
             lastRefreshFailureDetails = string.Empty;
 
@@ -713,7 +869,7 @@ namespace Network_A.Auth
             string refreshToken = SecureTokenStorage.GetRefreshToken();
             if (string.IsNullOrWhiteSpace(refreshToken)) return SetRefreshFailure(AuthFailureReason.Unauthorized, "Refresh token is empty.");
 
-            GlobalMessageManager.ShowInfo(RefreshProgressMessageId, "تمدید نشست", refreshProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
+            GlobalMessageManager.ShowInfo(RefreshProgressMessageId, "ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³Øª", refreshProgressMessage, string.Empty, 0f, GlobalMessageManager.MessageSource.Authentication);
 
             byte[] message = AuthProtoMapper.EncodeRefreshRequest(refreshToken);
             int timeoutSeconds = Mathf.Max(1, ServerConfig.TimeoutSeconds);
@@ -797,7 +953,7 @@ namespace Network_A.Auth
             }
         }
 
-        //* این تابع تغییر وضعیت شبکه را دریافت می‌کند و پس از بازیابی بر اساس مقدار ذخیره‌شده ورود خودکار یا دستی را آغاز می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ ØªØºÛŒÛŒØ± ÙˆØ¶Ø¹ÛŒØª Ø´Ø¨Ú©Ù‡ Ø±Ø§ Ø¯Ø±ÛŒØ§ÙØª Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ù¾Ø³ Ø§Ø² Ø¨Ø§Ø²ÛŒØ§Ø¨ÛŒ Ø¨Ø± Ø§Ø³Ø§Ø³ Ù…Ù‚Ø¯Ø§Ø± Ø°Ø®ÛŒØ±Ù‡â€ŒØ´Ø¯Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø± ÛŒØ§ Ø¯Ø³ØªÛŒ Ø±Ø§ Ø¢ØºØ§Ø² Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private async void HandleNetworkStateChanged(StartupNetworkSceneRouter.NetworkState state)
         {
             if (Instance != this || logoutRunning) return;
@@ -821,12 +977,14 @@ namespace Network_A.Auth
             CurrentUser = null;
             RequestManualLogin("network_recovered_remember_me_disabled");
             GlobalMessageManager.ClearNetworkMessages();
-            GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ورود لازم است", manualLoginMessage, "Network recovered while Remember Me is disabled.", 0f, GlobalMessageManager.MessageSource.Authentication);
+            GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ÙˆØ±ÙˆØ¯ Ù„Ø§Ø²Ù… Ø§Ø³Øª", manualLoginMessage, "Network recovered while Remember Me is disabled.", 0f, GlobalMessageManager.MessageSource.Authentication);
         }
 
-        //* این تابع پس از شکست غیرشبکه‌ای تمدید نشست، اطلاعات نشست محلی را پاک می‌کند و رابط ورود را نمایش می‌دهد.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù¾Ø³ Ø§Ø² Ø´Ú©Ø³Øª ØºÛŒØ±Ø´Ø¨Ú©Ù‡â€ŒØ§ÛŒ ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³ØªØŒ Ø§Ø·Ù„Ø§Ø¹Ø§Øª Ù†Ø´Ø³Øª Ù…Ø­Ù„ÛŒ Ø±Ø§ Ù¾Ø§Ú© Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ø±Ø§Ø¨Ø· ÙˆØ±ÙˆØ¯ Ø±Ø§ Ù†Ù…Ø§ÛŒØ´ Ù…ÛŒâ€ŒØ¯Ù‡Ø¯.
         private void HandleRefreshRequireLogin()
         {
+            if (GlobalAuthManager.IsMasterDevBypassEnabled) return;
+
             if (lastRefreshFailureReason == AuthFailureReason.NetworkUnavailable || lastRefreshFailureReason == AuthFailureReason.ServerUnavailable || lastRefreshFailureReason == AuthFailureReason.Timeout)
             {
                 if (!isLogin) SetAuthState(AuthState.WaitingForNetwork, lastRefreshFailureDetails);
@@ -839,10 +997,10 @@ namespace Network_A.Auth
             CurrentUser = null;
             RequestManualLogin(lastRefreshFailureDetails);
 
-            GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ورود دوباره لازم است", expiredSessionMessage, lastRefreshFailureDetails, 0f, GlobalMessageManager.MessageSource.Authentication);
+            GlobalMessageManager.ShowWarning(AuthErrorMessageId, "ÙˆØ±ÙˆØ¯ Ø¯ÙˆØ¨Ø§Ø±Ù‡ Ù„Ø§Ø²Ù… Ø§Ø³Øª", expiredSessionMessage, lastRefreshFailureDetails, 0f, GlobalMessageManager.MessageSource.Authentication);
         }
 
-        //* این تابع وضعیت ورود دستی را ثبت می‌کند و پنل ورود سراسری را نمایش می‌دهد.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ ÙˆØ¶Ø¹ÛŒØª ÙˆØ±ÙˆØ¯ Ø¯Ø³ØªÛŒ Ø±Ø§ Ø«Ø¨Øª Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ù¾Ù†Ù„ ÙˆØ±ÙˆØ¯ Ø³Ø±Ø§Ø³Ø±ÛŒ Ø±Ø§ Ù†Ù…Ø§ÛŒØ´ Ù…ÛŒâ€ŒØ¯Ù‡Ø¯.
         private void RequestManualLogin(string details)
         {
             CancelTransientLoginRetry("manual_login_required");
@@ -851,7 +1009,7 @@ namespace Network_A.Auth
             if (pnl_Login != null) pnl_Login.SetActive(true);
         }
 
-        //* این تابع پاسخ تمدید نشست را بررسی می‌کند و نشانه‌های دسترسی تازه را در حافظه امن ذخیره می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù¾Ø§Ø³Ø® ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³Øª Ø±Ø§ Ø¨Ø±Ø±Ø³ÛŒ Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ù†Ø´Ø§Ù†Ù‡â€ŒÙ‡Ø§ÛŒ Ø¯Ø³ØªØ±Ø³ÛŒ ØªØ§Ø²Ù‡ Ø±Ø§ Ø¯Ø± Ø­Ø§ÙØ¸Ù‡ Ø§Ù…Ù† Ø°Ø®ÛŒØ±Ù‡ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private bool SaveRefreshDto(AuthResponseDto dto, string previousRefreshToken)
         {
             if (dto == null) return SetRefreshFailure(AuthFailureReason.InvalidResponse, "Decoded refresh dto is null.");
@@ -887,7 +1045,7 @@ namespace Network_A.Auth
             return true;
         }
 
-        //* این تابع علت و جزئیات شکست تمدید نشست را ذخیره می‌کند و پیام انتظار را می‌بندد.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø¹Ù„Øª Ùˆ Ø¬Ø²Ø¦ÛŒØ§Øª Ø´Ú©Ø³Øª ØªÙ…Ø¯ÛŒØ¯ Ù†Ø´Ø³Øª Ø±Ø§ Ø°Ø®ÛŒØ±Ù‡ Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ù¾ÛŒØ§Ù… Ø§Ù†ØªØ¸Ø§Ø± Ø±Ø§ Ù…ÛŒâ€ŒØ¨Ù†Ø¯Ø¯.
         private bool SetRefreshFailure(AuthFailureReason reason, string details)
         {
             lastRefreshFailureReason = reason == AuthFailureReason.None ? AuthFailureReason.Unknown : reason;
@@ -900,9 +1058,9 @@ namespace Network_A.Auth
 
         #endregion
 
-        #region تلاش دوباره ورود خودکار
+        #region ØªÙ„Ø§Ø´ Ø¯ÙˆØ¨Ø§Ø±Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø±
 
-        //* این تابع پس از خطاهای موقت شبکه یا کانال نیتیو، فقط یک حلقه تلاش دوباره ورود خودکار را ایجاد می کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù¾Ø³ Ø§Ø² Ø®Ø·Ø§Ù‡Ø§ÛŒ Ù…ÙˆÙ‚Øª Ø´Ø¨Ú©Ù‡ ÛŒØ§ Ú©Ø§Ù†Ø§Ù„ Ù†ÛŒØªÛŒÙˆØŒ ÙÙ‚Ø· ÛŒÚ© Ø­Ù„Ù‚Ù‡ ØªÙ„Ø§Ø´ Ø¯ÙˆØ¨Ø§Ø±Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø± Ø±Ø§ Ø§ÛŒØ¬Ø§Ø¯ Ù…ÛŒ Ú©Ù†Ø¯.
         private void ScheduleTransientLoginRetry(string reason)
         {
             if (Instance != this || !rememberMeEnabled || CurrentAuthState == AuthState.Authenticated) return;
@@ -912,10 +1070,10 @@ namespace Network_A.Auth
             transientLoginRetryAttempt = 0;
             transientLoginRetryCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleCts.Token);
             _ = RunTransientLoginRetryAsync(reason, transientLoginRetryCts);
-            NetworkFileLogger.Warning("GLOBAL_AUTH_RETRY", "تلاش دوباره ورود خودکار زمان بندی شد | reason=" + (reason ?? string.Empty));
+            NetworkFileLogger.Warning("GLOBAL_AUTH_RETRY", "ØªÙ„Ø§Ø´ Ø¯ÙˆØ¨Ø§Ø±Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø± Ø²Ù…Ø§Ù† Ø¨Ù†Ø¯ÛŒ Ø´Ø¯ | reason=" + (reason ?? string.Empty));
         }
 
-        //* این تابع تا پایان مهلت بازیابی، هنگام برخط بودن سرور Login_Init را با فاصله افزایشی دوباره اجرا می کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ ØªØ§ Ù¾Ø§ÛŒØ§Ù† Ù…Ù‡Ù„Øª Ø¨Ø§Ø²ÛŒØ§Ø¨ÛŒØŒ Ù‡Ù†Ú¯Ø§Ù… Ø¨Ø±Ø®Ø· Ø¨ÙˆØ¯Ù† Ø³Ø±ÙˆØ± Login_Init Ø±Ø§ Ø¨Ø§ ÙØ§ØµÙ„Ù‡ Ø§ÙØ²Ø§ÛŒØ´ÛŒ Ø¯ÙˆØ¨Ø§Ø±Ù‡ Ø§Ø¬Ø±Ø§ Ù…ÛŒ Ú©Ù†Ø¯.
         private async Task RunTransientLoginRetryAsync(string reason, CancellationTokenSource ownerCts)
         {
             CancellationToken cancellationToken = ownerCts.Token;
@@ -930,7 +1088,7 @@ namespace Network_A.Auth
 
                     if (DateTime.UtcNow >= deadlineUtc)
                     {
-                        NetworkFileLogger.Warning("GLOBAL_AUTH_RETRY", "مهلت تلاش دوباره ورود خودکار پایان یافت | attempts=" + transientLoginRetryAttempt + " | reason=" + (reason ?? string.Empty));
+                        NetworkFileLogger.Warning("GLOBAL_AUTH_RETRY", "Ù…Ù‡Ù„Øª ØªÙ„Ø§Ø´ Ø¯ÙˆØ¨Ø§Ø±Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø± Ù¾Ø§ÛŒØ§Ù† ÛŒØ§ÙØª | attempts=" + transientLoginRetryAttempt + " | reason=" + (reason ?? string.Empty));
                         return;
                     }
 
@@ -958,7 +1116,7 @@ namespace Network_A.Auth
             }
             catch (OperationCanceledException)
             {
-                NetworkFileLogger.Info("GLOBAL_AUTH_RETRY", "تلاش دوباره ورود خودکار متوقف شد.");
+                NetworkFileLogger.Info("GLOBAL_AUTH_RETRY", "ØªÙ„Ø§Ø´ Ø¯ÙˆØ¨Ø§Ø±Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø± Ù…ØªÙˆÙ‚Ù Ø´Ø¯.");
             }
             catch (Exception ex)
             {
@@ -973,15 +1131,15 @@ namespace Network_A.Auth
             }
         }
 
-        //* این تابع حلقه تلاش دوباره ورود خودکار را پس از موفقیت، ورود دستی یا نابودی مدیر متوقف می کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ø­Ù„Ù‚Ù‡ ØªÙ„Ø§Ø´ Ø¯ÙˆØ¨Ø§Ø±Ù‡ ÙˆØ±ÙˆØ¯ Ø®ÙˆØ¯Ú©Ø§Ø± Ø±Ø§ Ù¾Ø³ Ø§Ø² Ù…ÙˆÙÙ‚ÛŒØªØŒ ÙˆØ±ÙˆØ¯ Ø¯Ø³ØªÛŒ ÛŒØ§ Ù†Ø§Ø¨ÙˆØ¯ÛŒ Ù…Ø¯ÛŒØ± Ù…ØªÙˆÙ‚Ù Ù…ÛŒ Ú©Ù†Ø¯.
         private void CancelTransientLoginRetry(string reason)
         {
             if (transientLoginRetryCts == null || transientLoginRetryCts.IsCancellationRequested) return;
             transientLoginRetryCts.Cancel();
-            NetworkFileLogger.Info("GLOBAL_AUTH_RETRY", "لغو شد | reason=" + (reason ?? string.Empty));
+            NetworkFileLogger.Info("GLOBAL_AUTH_RETRY", "Ù„ØºÙˆ Ø´Ø¯ | reason=" + (reason ?? string.Empty));
         }
 
-        //* این تابع مشخص می کند شکست ورود از نوع موقت و قابل تلاش دوباره است یا نه.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù…Ø´Ø®Øµ Ù…ÛŒ Ú©Ù†Ø¯ Ø´Ú©Ø³Øª ÙˆØ±ÙˆØ¯ Ø§Ø² Ù†ÙˆØ¹ Ù…ÙˆÙ‚Øª Ùˆ Ù‚Ø§Ø¨Ù„ ØªÙ„Ø§Ø´ Ø¯ÙˆØ¨Ø§Ø±Ù‡ Ø§Ø³Øª ÛŒØ§ Ù†Ù‡.
         private static bool IsTransientAuthFailure(AuthFailureReason reason)
         {
             return reason == AuthFailureReason.NetworkUnavailable || reason == AuthFailureReason.ServerUnavailable || reason == AuthFailureReason.Timeout;
@@ -989,15 +1147,15 @@ namespace Network_A.Auth
 
         #endregion
 
-        #region ابزارهای داخلی
+        #region Ø§Ø¨Ø²Ø§Ø±Ù‡Ø§ÛŒ Ø¯Ø§Ø®Ù„ÛŒ
 
-        //* این تابع کامل‌بودن مراجع رابط ورود سراسری را بدون جست‌وجوی خودکار در صحنه بررسی می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ú©Ø§Ù…Ù„â€ŒØ¨ÙˆØ¯Ù† Ù…Ø±Ø§Ø¬Ø¹ Ø±Ø§Ø¨Ø· ÙˆØ±ÙˆØ¯ Ø³Ø±Ø§Ø³Ø±ÛŒ Ø±Ø§ Ø¨Ø¯ÙˆÙ† Ø¬Ø³Øªâ€ŒÙˆØ¬ÙˆÛŒ Ø®ÙˆØ¯Ú©Ø§Ø± Ø¯Ø± ØµØ­Ù†Ù‡ Ø¨Ø±Ø±Ø³ÛŒ Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private bool HasValidLoginUi()
         {
             return pnl_Login != null && in_Log_UserName != null && in_Log_Pass != null && btn_Log != null;
         }
 
-        //* این تابع پنل و دکمه ورود سراسری را بر اساس وضعیت فعلی ورود تنظیم می‌کند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù¾Ù†Ù„ Ùˆ Ø¯Ú©Ù…Ù‡ ÙˆØ±ÙˆØ¯ Ø³Ø±Ø§Ø³Ø±ÛŒ Ø±Ø§ Ø¨Ø± Ø§Ø³Ø§Ø³ ÙˆØ¶Ø¹ÛŒØª ÙØ¹Ù„ÛŒ ÙˆØ±ÙˆØ¯ ØªÙ†Ø¸ÛŒÙ… Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
         private void ApplyLoginUiState(AuthState state)
         {
             if (pnl_Login != null)
@@ -1009,13 +1167,13 @@ namespace Network_A.Auth
             if (btn_Log != null) btn_Log.interactable = !authOperationRunning && !logoutRunning && state != AuthState.LoggingIn && state != AuthState.FetchingUser && state != AuthState.SigningOut;
         }
 
-        //* این تابع پیام و کد خطا را بررسی می‌کند و علت مناسب شکست را برای تصمیم‌گیری برمی‌گرداند.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ Ù¾ÛŒØ§Ù… Ùˆ Ú©Ø¯ Ø®Ø·Ø§ Ø±Ø§ Ø¨Ø±Ø±Ø³ÛŒ Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ø¹Ù„Øª Ù…Ù†Ø§Ø³Ø¨ Ø´Ú©Ø³Øª Ø±Ø§ Ø¨Ø±Ø§ÛŒ ØªØµÙ…ÛŒÙ…â€ŒÚ¯ÛŒØ±ÛŒ Ø¨Ø±Ù…ÛŒâ€ŒÚ¯Ø±Ø¯Ø§Ù†Ø¯.
         private AuthFailureReason ClassifyFailure(string error, int statusCode, bool networkError)
         {
             string decoded = AuthService.DecodeGrpcMessage(error ?? string.Empty);
             string upper = decoded.ToUpperInvariant();
 
-            //* فقط وضعیت نهایی مدیر شبکه برای تشخیص قطع ارتباط خوانده می‌شود و این کلاس بررسی جداگانه‌ای انجام نمی‌دهد.
+            //* ÙÙ‚Ø· ÙˆØ¶Ø¹ÛŒØª Ù†Ù‡Ø§ÛŒÛŒ Ù…Ø¯ÛŒØ± Ø´Ø¨Ú©Ù‡ Ø¨Ø±Ø§ÛŒ ØªØ´Ø®ÛŒØµ Ù‚Ø·Ø¹ Ø§Ø±ØªØ¨Ø§Ø· Ø®ÙˆØ§Ù†Ø¯Ù‡ Ù…ÛŒâ€ŒØ´ÙˆØ¯ Ùˆ Ø§ÛŒÙ† Ú©Ù„Ø§Ø³ Ø¨Ø±Ø±Ø³ÛŒ Ø¬Ø¯Ø§Ú¯Ø§Ù†Ù‡â€ŒØ§ÛŒ Ø§Ù†Ø¬Ø§Ù… Ù†Ù…ÛŒâ€ŒØ¯Ù‡Ø¯.
             if (StartupNetworkSceneRouter.Instance != null && StartupNetworkSceneRouter.CurrentState == StartupNetworkSceneRouter.NetworkState.InternetUnavailable) { return AuthFailureReason.NetworkUnavailable; }
 
             if (upper.Contains("REFRESH_TOKEN_EXPIRED") || upper.Contains("REFRESH TOKEN EXPIRED")) return AuthFailureReason.RefreshTokenExpired;
@@ -1037,7 +1195,7 @@ namespace Network_A.Auth
             return AuthFailureReason.Unknown;
         }
 
-        //* این تابع وضعیت کلی ورود را تغییر می‌دهد، آن را در گزارش ثبت می‌کند و رویداد مربوط را می‌فرستد.
+        //* Ø§ÛŒÙ† ØªØ§Ø¨Ø¹ ÙˆØ¶Ø¹ÛŒØª Ú©Ù„ÛŒ ÙˆØ±ÙˆØ¯ Ø±Ø§ ØªØºÛŒÛŒØ± Ù…ÛŒâ€ŒØ¯Ù‡Ø¯ØŒ Ø¢Ù† Ø±Ø§ Ø¯Ø± Ú¯Ø²Ø§Ø±Ø´ Ø«Ø¨Øª Ù…ÛŒâ€ŒÚ©Ù†Ø¯ Ùˆ Ø±ÙˆÛŒØ¯Ø§Ø¯ Ù…Ø±Ø¨ÙˆØ· Ø±Ø§ Ù…ÛŒâ€ŒÙØ±Ø³ØªØ¯.
         private void SetAuthState(AuthState state, string details)
         {
             AuthState previous = CurrentAuthState;

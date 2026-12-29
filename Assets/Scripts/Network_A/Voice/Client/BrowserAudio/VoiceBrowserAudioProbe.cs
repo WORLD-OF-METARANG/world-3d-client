@@ -38,6 +38,7 @@ namespace Network_A.Voice.Client.BrowserAudio
         private bool running;
         private bool finished;
 
+#if DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void InstallOnlyForExplicitTestUrl()
         {
@@ -48,6 +49,7 @@ namespace Network_A.Voice.Client.BrowserAudio
             DontDestroyOnLoad(host);
             host.AddComponent<VoiceBrowserAudioProbe>();
         }
+#endif
 
         private void Awake()
         {

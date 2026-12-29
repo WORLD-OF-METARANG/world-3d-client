@@ -19,6 +19,7 @@ namespace Network_A.Voice.Client.Diagnostics
         private uint previousReceivedSequence;
         private int previousStreamCount = -1;
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
         {
@@ -30,6 +31,7 @@ namespace Network_A.Voice.Client.Diagnostics
 
             Debug.Log("G4_UNITY_VOICE_PLAYBACK_TRACE_PROBE=READY");
         }
+#endif
 
         private static VoiceClientPlaybackTraceProbe FindExistingProbe()
         {
@@ -118,16 +120,19 @@ namespace Network_A.Voice.Client.Diagnostics
             bool speakerOff = ReadBoolField(playback, "speakerOff");
             object streamsObject = ReadField(playback, "streams");
             int streamCount = CountObject(streamsObject);
+            int nativeStreamCount = CountAttachedNativePlaybackStreams();
+            int effectiveStreamCount = streamCount > 0 ? streamCount : nativeStreamCount;
 
             string playbackSnapshot =
                 "G4_UNITY_VOICE_PLAYBACK_OBSERVED" +
                 " | type=" + playback.GetType().FullName +
                 " | speakerOff=" + speakerOff +
-                " | streamCount=" + streamCount;
+                " | streamCount=" + streamCount +
+                " | nativeStreamCount=" + nativeStreamCount;
 
             EmitChanged(ref lastPlaybackSnapshot, playbackSnapshot);
 
-            if (lastReceivedSequence > 0 && activeSessionCount > 0 && streamCount == 0 && previousStreamCount == 0)
+            if (lastReceivedSequence > 0 && activeSessionCount > 0 && effectiveStreamCount == 0 && previousStreamCount == 0)
             {
                 Debug.LogWarning(
                     "G4_UNITY_VOICE_PLAYBACK_NO_STREAM_AFTER_RECEIVE" +
@@ -136,9 +141,30 @@ namespace Network_A.Voice.Client.Diagnostics
                     " | speakerOff=" + speakerOff);
             }
 
-            previousStreamCount = streamCount;
+            previousStreamCount = effectiveStreamCount;
 
             EmitStreamDetails(streamsObject);
+        }
+
+        private static int CountAttachedNativePlaybackStreams()
+        {
+            MonoBehaviour bridge = FindComponentByTypeName("WindowsWebRtcVoiceBridge");
+            if (bridge == null) return 0;
+
+            object consumersObject = ReadField(bridge, "consumers");
+            if (!(consumersObject is IEnumerable consumers)) return 0;
+
+            int attached = 0;
+            foreach (object entry in consumers)
+            {
+                object playing = ReadProperty(entry, "Value");
+                if (playing == null) continue;
+
+                AudioSource source = ReadField(playing, "Source") as AudioSource;
+                if (source != null) attached++;
+            }
+
+            return attached;
         }
 
         private static void EmitStreamDetails(object streamsObject)

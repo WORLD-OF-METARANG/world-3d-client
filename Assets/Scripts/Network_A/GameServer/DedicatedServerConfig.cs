@@ -32,6 +32,7 @@ namespace Network_A.GameServer
         public float heartbeatIntervalSeconds;
         public bool autoStart;
         public bool verboseLogs;
+        public bool blockExternalControlPlaneRequestsForLocalTest;
     }
 
     public class DedicatedServerConfig : MonoBehaviour
@@ -45,6 +46,9 @@ namespace Network_A.GameServer
         [SerializeField] private bool allowRuntimeOverrides = true;
         [SerializeField] private bool autoStartWhenServerFlagExists = true;
         [SerializeField] private bool logRuntimeOverrideSource = true;
+
+        [Header("Local Test Safety")]
+        [SerializeField] private bool blockExternalControlPlaneRequestsForLocalTest = false;
 
         [Header("Node Game Server Control")]
         [SerializeField] private string controlBaseUrl = "https://dev-world-3d.metarang.com";
@@ -101,7 +105,8 @@ namespace Network_A.GameServer
                 serviceToken = SafeTrim(serviceToken),
                 heartbeatIntervalSeconds = Mathf.Max(1f, heartbeatIntervalSeconds),
                 autoStart = autoStart,
-                verboseLogs = verboseLogs
+                verboseLogs = verboseLogs,
+                blockExternalControlPlaneRequestsForLocalTest = blockExternalControlPlaneRequestsForLocalTest
             };
         }
 

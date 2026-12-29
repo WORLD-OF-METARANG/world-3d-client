@@ -1,4 +1,4 @@
-#if !UNITY_WEBGL || UNITY_EDITOR
+#if (!UNITY_WEBGL || UNITY_EDITOR) && (UNITY_EDITOR || DEVELOPMENT_BUILD)
 using System;
 using System.IO;
 using UnityEngine;

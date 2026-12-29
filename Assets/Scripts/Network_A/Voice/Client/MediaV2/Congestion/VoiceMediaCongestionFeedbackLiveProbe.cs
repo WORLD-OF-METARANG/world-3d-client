@@ -19,6 +19,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
         private TaskCompletionSource<VoiceMediaV2BindResult> bindCompletion;
         private int pongCount;
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Bootstrap()
         {
@@ -27,6 +28,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
             DontDestroyOnLoad(target);
             target.AddComponent<VoiceMediaCongestionFeedbackLiveProbe>();
         }
+#endif
 
         // این تابع آزمون زنده را فقط روی اتصال رسانه مستقل اجرا می کند و هیچ فریم صدای واقعی را وارد این مسیر نمی کند.
         private async void Awake()

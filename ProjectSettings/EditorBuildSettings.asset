@@ -5,21 +5,18 @@ EditorBuildSettings:
   m_ObjectHideFlags: 0
   serializedVersion: 2
   m_Scenes:
-  - enabled: 0
+  - enabled: 1
     path: Assets/Scenes/Grpc/Grpc_Login.unity
     guid: 940c3ef81f501354f84d9986e1988087
-  - enabled: 0
+  - enabled: 1
     path: Assets/Scenes/Grpc/Avatar Selector.unity
-    guid: 29ab025fc95b80d40948aeca5e3f3b06
-  - enabled: 0
-    path: Assets/Scenes/Grpc/Lobby 1.unity
-    guid: 9bcd695aeec94504d8fef5b3302458eb
-  - enabled: 0
-    path: Assets/Scenes/Grpc/Grpc_Enviroment.unity
-    guid: 831abbb51c724af4085810c24da2aae4
-  - enabled: 0
-    path: Assets/Scenes/Grpc/Grpc_Enviroment_Voice.unity
-    guid: 87eb83574ef76144bbc9a24f13e13abc
+    guid: bae30a02a586d124ab676d5c2271bc8b
+  - enabled: 1
+    path: Assets/Scenes/Grpc/Lobby 1 WebGL.unity
+    guid: 1b9d6ca4e139d304db6fe1ede1127d54
+  - enabled: 1
+    path: Assets/Scenes/Grpc/WebGL_Enviroment_Voice.unity
+    guid: f8ecc84f9f15b2c47bc5193a033887aa
   m_configObjects:
     Unity.XR.Oculus.Settings: {fileID: 11400000, guid: bfa1182bd221b4ca89619141f66f1260, type: 2}
     Unity.XR.WindowsMR.Settings: {fileID: 11400000, guid: dc5a169419fa04987b057f65238cf3ba, type: 2}

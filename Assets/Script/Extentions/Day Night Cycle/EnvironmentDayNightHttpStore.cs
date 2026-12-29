@@ -6,8 +6,9 @@ namespace Meta
 {
     /// <summary>
     /// HTTP store for the employer model (Node.js + JSON files). Plugs the environment day/night
-    /// state into the shared <c>tools/meta-environment-json-server</c> service; it is disabled until
-    /// a base URL is configured, so nothing changes for the project until then.
+    /// state into the module-bundled service at
+    /// <c>Assets/Script/Extentions/Day Night Cycle/Server</c>; it is disabled until a base URL is
+    /// configured, so nothing changes for the project until then.
     ///
     /// Contract (see <see cref="EnvironmentDayNightPath"/>):
     ///   GET {baseUrl}/environments/{environmentId}/daynight.json
@@ -43,10 +44,12 @@ namespace Meta
         public const string OwnerHeader = "X-Is-Environment-Owner";
 
         private bool _warnedDisabled;
+        private bool _warnedSyncStub;
+        private bool _warnedVisitorSave;
 
         public string Describe => "Http";
 
-        public bool Enabled => !string.IsNullOrEmpty(BaseUrl);
+        public bool Enabled => !string.IsNullOrWhiteSpace(BaseUrl);
 
         // ------------------------------------------------------------------ read
         public bool TryLoad(string environmentId, out EnvironmentDayNightState state)
@@ -60,8 +63,12 @@ namespace Meta
             }
 
             // Synchronous read would stall the render thread; the caller must use TryLoadAsync.
-            Debug.Log("[DayNight] HttpEnvironmentDayNightStore.TryLoad is a stub and always reports " +
-                      "'unavailable'. Use TryLoadAsync(callback) so the read happens off the critical path.");
+            if (!_warnedSyncStub)
+            {
+                _warnedSyncStub = true;
+                Debug.Log("[DayNight] HttpEnvironmentDayNightStore.TryLoad is a stub and always reports " +
+                          "'unavailable'. Use TryLoadAsync(callback) so the read happens off the critical path.");
+            }
             return false;
         }
 
@@ -84,11 +91,34 @@ namespace Meta
 
             string url = BuildUrl(environmentId);
             HttpRunner.Start(url, null, null, ContentType, false, TimeoutSeconds,
-                (payload, respOk) =>
+                (payload, respOk, statusCode, error) =>
                 {
                     EnvironmentDayNightState parsed = EnvironmentDayNightState.Default;
                     bool loadOk = respOk && !string.IsNullOrEmpty(payload) &&
                                   TryParseWire(payload, environmentId, out parsed, respOk);
+                    if (loadOk)
+                    {
+                        Debug.Log($"[DayNight] Restore OK environment='{environmentId}' status={statusCode}");
+                    }
+                    else if (statusCode == 404)
+                    {
+                        Debug.Log($"[DayNight] Restore MISS environment='{environmentId}' status=404 reason=first_run");
+                    }
+                    else if (statusCode >= 400)
+                    {
+                        Debug.LogWarning($"[DayNight] Restore HTTP ERROR environment='{environmentId}' " +
+                                         $"status={statusCode} error='{error}'");
+                    }
+                    else if (respOk)
+                    {
+                        Debug.LogWarning($"[DayNight] Restore MISS environment='{environmentId}' " +
+                                         $"status={statusCode} reason=empty_or_invalid_json");
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[DayNight] Restore HTTP ERROR environment='{environmentId}' " +
+                                         $"status={statusCode} error='{error}'");
+                    }
                     onLoaded(loadOk ? parsed : EnvironmentDayNightState.Default, loadOk);
                 });
         }
@@ -103,13 +133,38 @@ namespace Meta
             }
             if (string.IsNullOrEmpty(environmentId)) return;
 
+            // The owner gate is enforced in Meta_DayNightCycle.SaveEnvironmentState; this second
+            // check keeps direct/legacy callers from PUTting a visitor snapshot into the place.
+            if (!state.IsOwner)
+            {
+                if (!_warnedVisitorSave)
+                {
+                    _warnedVisitorSave = true;
+                    Debug.Log("[DayNight] Http store refused a visitor snapshot (IsOwner=false); " +
+                              "only the environment owner writes daynight.json.");
+                }
+                return;
+            }
+
             // Stamp here too: the module already stamps in CaptureState, but the store must not
             // depend on the caller doing it (and the contract requires a fresh updatedAt).
             EnvironmentDayNightState stamped = state.Stamp(environmentId);
 
             string body = JsonUtility.ToJson(BuildWireDoc(stamped));
             HttpRunner.Start(BuildUrl(environmentId), body, "PUT", ContentType,
-                             stamped.IsOwner, TimeoutSeconds, null);
+                             stamped.IsOwner, TimeoutSeconds, (payload, ok, statusCode, error) =>
+                             {
+                                 if (ok)
+                                 {
+                                     Debug.Log($"[DayNight] Save OK environment='{environmentId}' " +
+                                               $"status={statusCode} updatedBy='{stamped.updatedBy}'");
+                                 }
+                                 else
+                                 {
+                                     Debug.LogWarning($"[DayNight] Save FAIL environment='{environmentId}' " +
+                                                      $"status={statusCode} error='{error}'");
+                                 }
+                             });
         }
 
         // ------------------------------------------------------------- JSON wire
@@ -247,8 +302,11 @@ namespace Meta
         /// <summary>Fire-and-forget coroutine host. Hidden, not saved, created per request then destroyed.</summary>
         private sealed class HttpRunner : MonoBehaviour
         {
+            private static bool _warnedUnsendable;
+            private Coroutine _routine;
+
             public static void Start(string url, string body, string method, string contentType,
-                                     bool isOwner, int timeout, Action<string, bool> onDone)
+                                     bool isOwner, int timeout, Action<string, bool, long, string> onDone)
             {
                 var go = new GameObject("~DayNightHttpRunner")
                 {
@@ -259,21 +317,36 @@ namespace Meta
             }
 
             private void Run(string url, string body, string method, string contentType,
-                             bool isOwner, int timeout, Action<string, bool> onDone)
+                             bool isOwner, int timeout, Action<string, bool, long, string> onDone)
             {
-                StartCoroutine(RunRoutine(url, body, method, contentType, isOwner, timeout, onDone));
+                _routine = StartCoroutine(RunRoutine(url, body, method, contentType, isOwner, timeout, onDone));
+            }
+
+            private void OnDisable()
+            {
+                // Abort the routine when the host is disabled or destroyed (edit mode,
+                // scene teardown, Play Mode exit). The in-flight request is abandoned;
+                // the runner GameObject is destroyed together with the host.
+                if (_routine != null)
+                {
+                    StopCoroutine(_routine);
+                    _routine = null;
+                }
             }
 
             private System.Collections.IEnumerator RunRoutine(string url, string body, string method,
                                                               string contentType, bool isOwner, int timeout,
-                                                              Action<string, bool> onDone)
+                                                              Action<string, bool, long, string> onDone)
             {
-                UnityWebRequest request = string.IsNullOrEmpty(method)
+                bool isRead = string.IsNullOrEmpty(method) ||
+                              string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase);
+
+                UnityWebRequest request = isRead
                     ? UnityWebRequest.Get(url)
                     : new UnityWebRequest(url, method);
 
                 if (!string.IsNullOrEmpty(contentType)) request.SetRequestHeader("Content-Type", contentType);
-                if (!string.IsNullOrEmpty(method) && isOwner)
+                if (!isRead && isOwner)
                     request.SetRequestHeader(OwnerHeader, "true");
 
                 if (!string.IsNullOrEmpty(body))
@@ -285,19 +358,59 @@ namespace Meta
                 request.timeout = timeout > 0 ? timeout : 10;
 
                 bool ok = false;
+                bool aborted = false;
                 string payload = null;
+                long statusCode = 0;
+                string errorText = null;
+                UnityWebRequestAsyncOperation operation = null;
+
+                // Unity throws synchronously from SendWebRequest() when Player Settings disallows
+                // insecure HTTP (a common misconfiguration for the plain-http module server). Catch
+                // it here: a contained warning + PlayerPrefs fallback is better than a stack trace
+                // per GET/PUT and a half-started coroutine.
                 try
                 {
-                    yield return request.SendWebRequest();
-                    ok = request.result == UnityWebRequest.Result.Success;
-                    if (ok)
+                    operation = request.SendWebRequest();
+                }
+                catch (Exception e)
+                {
+                    WarnUnsendable(url, e);
+                    errorText = e.Message;
+                }
+
+                try
+                {
+                    if (operation != null)
                     {
-                        // Read the body BEFORE Dispose, otherwise downloadHandler is already gone.
-                        payload = request.downloadHandler != null ? request.downloadHandler.text : null;
-                    }
-                    else
-                    {
-                        Debug.LogWarning($"[DayNight] Environment state request '{request.url}' failed: {request.error}");
+                        yield return operation;
+                        if (!Application.isPlaying)
+                        {
+                            // Play Mode was exited while the request was in flight; the operation
+                            // completed during edit mode. Abort the routine: no result processing
+                            // and no callback; the finally blocks below tear the runner down with
+                            // DestroyImmediate (edit mode forbids Destroy).
+                            aborted = true;
+                        }
+                        else
+                        {
+                            statusCode = request.responseCode;
+                            ok = request.result == UnityWebRequest.Result.Success;
+                            if (ok)
+                            {
+                                // Read the body BEFORE Dispose, otherwise downloadHandler is already gone.
+                                payload = request.downloadHandler != null ? request.downloadHandler.text : null;
+                            }
+                            else
+                            {
+                                errorText = request.error;
+                                // A 404 on GET is the normal "this place has never been saved" first run,
+                                // not an error worth a warning on every Play.
+                                bool firstRunMiss = isRead && request.responseCode == 404;
+                                if (!firstRunMiss)
+                                    Debug.LogWarning($"[DayNight] Environment state request '{request.url}' failed: " +
+                                                     $"status={request.responseCode} error='{request.error}'");
+                            }
+                        }
                     }
                 }
                 finally
@@ -305,10 +418,46 @@ namespace Meta
                     request.Dispose();
                 }
 
-                onDone?.Invoke(payload, ok);
+                try
+                {
+                    if (!aborted)
+                    {
+                        onDone?.Invoke(payload, ok, statusCode, errorText);
+                    }
+                }
+                finally
+                {
+                    _routine = null;
+                    // One request per runner object: destroy the hidden HOST, not just the
+                    // component, otherwise a DontDestroyOnLoad GameObject leaks per request.
+                    if (this != null)
+                    {
+                        // Destroy is not allowed in edit mode (the routine can be resumed
+                        // after Play Mode exit), so use DestroyImmediate there.
+                        if (Application.isPlaying)
+                            Destroy(gameObject);
+                        else
+                            DestroyImmediate(gameObject);
+                    }
+                }
+            }
 
-                // One request per runner object: clean up as soon as this coroutine is done.
-                Destroy(this);
+            private static void WarnUnsendable(string url, Exception e)
+            {
+                string message = e != null ? e.Message : "unknown error";
+                bool insecure = message.IndexOf("Insecure", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (insecure)
+                {
+                    if (_warnedUnsendable) return;
+                    _warnedUnsendable = true;
+                    Debug.LogWarning("[DayNight] HTTP store skipped: Player Settings disallows insecure " +
+                                     "HTTP. Use an https:// BaseUrl, or enable 'Allow downloads over HTTP' " +
+                                     "for this build. PlayerPrefs persistence stays active. URL: " + url);
+                    return;
+                }
+
+                Debug.LogWarning($"[DayNight] Environment state request '{url}' could not start: {message}");
             }
         }
     }

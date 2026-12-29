@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -26,6 +27,37 @@ namespace Meta
         [Header("References")]
         public Light Sun;
         public Material DayNightSkybox;
+
+        [Header("Skybox by phase")]
+        [Tooltip("Swap RenderSettings.skybox by clock phase (Day / Dusk / Night). An empty slot falls " +
+                 "back to the fixed DayNightSkybox above; everything empty keeps the scene's own sky.")]
+        public bool ApplySkybox = true;
+        [Tooltip("Sky for the DAY band: Time01 inside [DayStart01, DuskStart01). Assign e.g. Sky_Anime_01_Day_a.")]
+        public Material SkyDay;
+        [Tooltip("Optional sky for the DUSK band: [DuskStart01, NightStart01). Assign e.g. Sky_Anime_01_dusk_a.")]
+        public Material SkyDusk;
+        [Tooltip("Sky for everything else (NIGHT). Assign e.g. Sky_Anime_01_Night_a / _c.")]
+        public Material SkyNight;
+        [Tooltip("Clock phase where the DAY sky starts. 0 = midnight, 0.5 = noon, 1 = next midnight.")]
+        [Range(0f, 1f)] public float DayStart01 = 0.25f;
+        [Tooltip("Clock phase where the DUSK sky starts. Must be >= DayStart01 (clamped at runtime).")]
+        [Range(0f, 1f)] public float DuskStart01 = 0.55f;
+        [Tooltip("Clock phase where the NIGHT sky starts. Must be >= DuskStart01 (clamped at runtime).")]
+        [Range(0f, 1f)] public float NightStart01 = 0.70f;
+        [Tooltip("Cross-fade the sky across each phase boundary instead of a hard swap: the assigned " +
+                 "sky sinks to black exposure as a boundary nears and the next sky rises after it. " +
+                 "Stateless - a pure function of Time01, so network time jumps land inside the window. " +
+                 "Needs materials with an _Exposure property (Skybox/Cubemap has one); otherwise the " +
+                 "previous hard-swap behavior is kept.")]
+        public bool SmoothSkyTransitions = true;
+        [Tooltip("Seconds of visual crossfade around every phase boundary: half before, half after. " +
+                 "Internally converted to clock units by the current day length (360 / RotationSpeed), " +
+                 "so changing day speed keeps the recorded seconds honest.")]
+        [Range(0f, 30f)] public float SkyBlendSeconds = 15f;
+        [Tooltip("Minimum fraction of the target exposure the sky keeps while blending. " +
+                 "0.2-0.35 keeps every phase readable (dusk glow / night stars never go pure black); " +
+                 "approaching 0 recovers the old full dip-to-black, 1 disables the brightness dip.")]
+        [Range(0.05f, 1f)] public float SkyBlendFloor = 0.3f;
 
         [Header("Cycle")]
         [Tooltip("Degrees per second. 360 / value = seconds for one full day. 2 = 180 s per day.")]
@@ -132,6 +164,21 @@ namespace Meta
         private Texture2D _glowTexture;
         private bool _warnedFarClip;
         private bool _warnedShader;
+        private bool _persistSpeedWarned;
+
+        /// <summary>
+        /// Watchable band used when a speed arrives via <see cref="ApplyState"/> (persisted store
+        /// load OR owner snapshot). Speeds INSIDE the band are applied; speeds outside it are
+        /// IGNORED and the component keeps its scene/prefab value - no clamp-as-cure, so a stale
+        /// 200 never turns into a locked-in 12. Values set directly on the component at runtime
+        /// (Inspector / button drags) are never restricted by this band.
+        /// </summary>
+        public const float MinRestoredSpeed = 0.05f;
+        /// <summary>
+        /// Band ceiling: 6 deg/s = a 60 s day. The old demo values 12 and 200 deg/s are rejected
+        /// as scene-pacing hijacks; the authored lobby value is 2 deg/s (180 s day).
+        /// </summary>
+        public const float MaxRestoredSpeed = 6f;
 
         // ---- Optional atmosphere cache ----
         private Color _defaultSunColor;
@@ -140,6 +187,15 @@ namespace Meta
         private FogMode _defaultFogMode;
         private float _defaultFogDensity;
         private Material _createdSkyMaterial;
+
+        // ---- Skybox by phase (change-only assignment; user materials are never destroyed) ----
+        private Material _appliedSkyMaterial;
+
+        // Smooth phase blends: RUNTIME COPIES carry the _Exposure tweening, so the user's shared
+        // assets are mutated by nobody. Created lazily per shared material, destroyed on every
+        // reset path - never recreated per frame, never leaked.
+        private readonly Dictionary<Material, Material> _skyInstances = new Dictionary<Material, Material>();
+        private readonly Dictionary<Material, float> _skyExposureTargets = new Dictionary<Material, float>();
 
         // ---- Absolute time model + authority (part 1/6 state, part 2/6 modes) ----
         [SerializeField, Tooltip("Who drives the environment. LocalAuthoritySimulate = this peer " +
@@ -186,12 +242,14 @@ namespace Meta
         private string _httpBaseUrl = "";
 
         private EnvironmentDayNightHttpStore _httpStore;
+        private bool _warnedHttpStoreWithoutBaseUrl;
 
         private Quaternion _cycleBaseRotation;   // sun orientation at _time01 == 0
         private bool _ownerDeniedLogged;
         private float _lastDiscUpdate = -999f;
         private bool _discVisible;
         private bool _environmentReady;
+        private bool _sunReplacedLogged;
 
         // ---- Persistence ----
         private static IEnvironmentDayNightStore _defaultStore;
@@ -201,6 +259,15 @@ namespace Meta
         private int _lastSavedMinute = -1;
         private bool _lastSavedRunning;
         private float _lastSavedSpeed = -1f;
+        private int _localActionVersion;                        // guards async restore vs. user ON/OFF
+        [SerializeField] private string _updatedBy = string.Empty;
+
+        /// <summary>Logged-in citizen/user id written to HTTP persistence when available.</summary>
+        public string UpdatedBy
+        {
+            get => _updatedBy ?? string.Empty;
+            set => _updatedBy = value != null ? value.Trim() : string.Empty;
+        }
 
         /// <summary>The PLACE whose day/night is persisted. Empty disables persistence.</summary>
         public string EnvironmentId
@@ -242,17 +309,32 @@ namespace Meta
             {
                 if (_store != null) return _store;
 
-                if (_useHttpStore && !string.IsNullOrEmpty(_httpBaseUrl))
+                if (_useHttpStore)
                 {
-                    if (_httpStore == null) _httpStore = new EnvironmentDayNightHttpStore();
-                    if (_httpStore.BaseUrl != _httpBaseUrl) _httpStore.BaseUrl = _httpBaseUrl;
-                    return _httpStore;
+                    if (!string.IsNullOrEmpty(_httpBaseUrl))
+                    {
+                        if (_httpStore == null) _httpStore = new EnvironmentDayNightHttpStore();
+                        if (_httpStore.BaseUrl != _httpBaseUrl) _httpStore.BaseUrl = _httpBaseUrl;
+                        return _httpStore;
+                    }
+
+                    WarnHttpStoreWithoutBaseUrlOnce();
                 }
 
                 if (_defaultStore == null) _defaultStore = new EnvironmentDayNightPlayerPrefsStore();
                 return _store = _defaultStore;
             }
             set => _store = value;
+        }
+
+        /// <summary>One clear line when HTTP persistence is requested without a BaseUrl.</summary>
+        private void WarnHttpStoreWithoutBaseUrlOnce()
+        {
+            if (_warnedHttpStoreWithoutBaseUrl) return;
+            _warnedHttpStoreWithoutBaseUrl = true;
+            Debug.LogWarning("[DayNight] Use Http Store is ON but Http Base Url is empty. " +
+                             "Falling back to PlayerPrefs. Example Base Url: http://127.0.0.1:8788 " +
+                             "(contract: {base}/environments/{environmentId}/daynight.json).");
         }
 
         /// <summary>
@@ -371,20 +453,88 @@ namespace Meta
             }
         }
 
-        private void ResolveSun()
+        /// <summary>
+        /// True when a light can actually drive the visible cycle: a directional light that is
+        /// enabled and lives in the active hierarchy. An assigned but disabled / non-directional
+        /// light (the lobby's RadarBoostLight is one) is NOT usable.
+        /// </summary>
+        public static bool IsUsableSun(Light light)
         {
-            if (Sun == null) Sun = RenderSettings.sun;
+            return light != null
+                && light.type == LightType.Directional
+                && light.enabled
+                && light.gameObject.activeInHierarchy;
+        }
 
-            if (Sun == null)
+        private static bool IsRadarBoost(Light light)
+        {
+            return light != null &&
+                   light.name.IndexOf("RadarBoost", System.StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Best enabled directional light in the scene. Prefers RenderSettings.sun, then a light
+        /// named like a real sun, and never picks the minimap-only RadarBoostLight.
+        /// </summary>
+        private static Light FindBestDirectionalSun()
+        {
+            Light best = null;
+            int bestScore = int.MinValue;
+
+            foreach (var light in FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None))
             {
-                var lights = FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-                foreach (var l in lights)
+                if (!IsUsableSun(light)) continue;
+
+                int score = 0;
+                if (light == RenderSettings.sun) score += 100;
+                if (light.name.IndexOf("Directional", System.StringComparison.OrdinalIgnoreCase) >= 0) score += 10;
+                if (light.name.IndexOf("Sun", System.StringComparison.OrdinalIgnoreCase) >= 0) score += 5;
+                if (IsRadarBoost(light)) score -= 100;
+                if (light.shadows != LightShadows.None) score += 2;
+                if (light.intensity > 0f) score += 1;
+
+                if (score > bestScore)
                 {
-                    if (l != null && l.type == LightType.Directional) { Sun = l; break; }
+                    bestScore = score;
+                    best = light;
                 }
             }
+            return best;
+        }
 
-            if (Sun == null && CreateSunIfMissing)
+        private void ResolveSun()
+        {
+            // Keep an intentionally assigned, usable sun (unless it is the minimap boost light).
+            if (IsUsableSun(Sun) && !IsRadarBoost(Sun)) return;
+
+            Light assigned = Sun;
+            Light best = FindBestDirectionalSun();
+
+            if (best != null)
+            {
+                if (assigned != null && assigned != best && !_sunReplacedLogged)
+                {
+                    _sunReplacedLogged = true;
+                    Debug.LogWarning($"[Meta_DayNightCycle] Assigned Sun '{assigned.name}' is not a usable " +
+                                     $"directional light; using the scene's main light '{best.name}' instead.");
+                }
+                Sun = best;
+                return;
+            }
+
+            // No enabled directional light exists. Keep a directional assignment so a system that
+            // enables it later can still drive the cycle; never keep a spot/point light as the sun.
+            if (Sun != null && Sun.type == LightType.Directional)
+            {
+                if (EnableLog)
+                    Debug.LogWarning($"[Meta_DayNightCycle] Sun '{Sun.name}' is disabled; the cycle " +
+                                     "cannot render until it is enabled.");
+                return;
+            }
+
+            Sun = null;
+
+            if (CreateSunIfMissing)
             {
                 var go = new GameObject(SUN_LIGHT_NAME);
                 go.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
@@ -403,7 +553,8 @@ namespace Meta
 
         private void OnEnable()
         {
-            if (IsEnabled) ApplyToggle();
+            // Visitors never simulate: their visuals come only from ApplyState().
+            if (SimulatesLocally && IsEnabled) ApplyToggle();
         }
 
         private void OnDisable()
@@ -417,6 +568,7 @@ namespace Meta
             SaveEnvironmentState();
             if (IsEnabled) ResetToDefault();
             DestroyCreatedObjects();
+            DestroyPhaseSkyRuntime();   // belt & braces: ResetToDefault above already cleared them when set
         }
 
         // =====================================================================
@@ -425,16 +577,38 @@ namespace Meta
         public void ToggleCycle(bool enable)
         {
             if (!CanWriteEnvironment()) return;
-            IsEnabled = enable;
+
+            // Any explicit user choice wins over an HTTP restore that is still in flight.
+            _localActionVersion++;
+
+            if (enable)
+            {
+                // Fail closed: never report ON when there is no usable sun/environment to drive.
+                if (!EnsureCycleEnvironment())
+                {
+                    IsEnabled = false;
+                    ApplyToggle();                  // restores the cached lighting state
+                    return;
+                }
+
+                IsEnabled = true;
+                ApplyToggle();
+                SaveIfMeaningfullyChanged();       // running state changed -> persist now
+                return;
+            }
+
+            IsEnabled = false;
             ApplyToggle();
-            SaveIfMeaningfullyChanged();       // running state changed -> persist now
+            SaveIfMeaningfullyChanged();
         }
 
         public void ForceResetToDefault()
         {
             if (!CanWriteEnvironment()) return;
+            _localActionVersion++;
             ResetToDefault();
             IsEnabled = false;
+            SaveIfMeaningfullyChanged();
         }
 
         public void RecacheInitialValues()
@@ -442,6 +616,18 @@ namespace Meta
             if (!CanWriteEnvironment()) return;
             CacheInitialValues();
             if (EnableLog) Debug.Log("[Meta_DayNightCycle] Initial lighting values re-cached");
+        }
+
+        /// <summary>
+        /// ONE phrase for every DayNight status label (ControlPanel card, legacy SceneTool card), derived
+        /// from exactly the fields the simulation uses (SimulatesLocally + IsEnabled), so the label can
+        /// never contradict the moving numbers: while values keep changing because a running cycle -
+        /// local OR remotely owned - drives them, this reports ON*, never a bare OFF.
+        /// </summary>
+        public string DescribeCycleState()
+        {
+            if (IsEnabled) return SimulatesLocally ? "ON" : "ON (synced from place owner)";
+            return SimulatesLocally ? "OFF (manual time)" : "OFF (waiting for place owner)";
         }
 
         // =====================================================================
@@ -478,9 +664,14 @@ namespace Meta
             _loadedFromStore = true;              // one request per environment id
             string environmentId = _environmentId;
             string describe = store.Describe;
+            int actionAtRequest = _localActionVersion;
             asyncStore.TryLoadAsync(environmentId, (loaded, ok) =>
             {
                 if (!ok || _environmentId != environmentId) return;   // place changed / miss / server down
+
+                // A user pressed ON/OFF/Reset while the GET was in flight: that explicit choice
+                // must win over a stale snapshot, otherwise the label and the simulation disagree.
+                if (_localActionVersion != actionAtRequest) return;
 
                 loaded.IsOwner = SimulatesLocally;                // data, not a command: the role stays local
                 ApplyState(loaded, snap: true);
@@ -558,7 +749,8 @@ namespace Meta
                 RotationSpeed = RotationSpeed,
                 IsOwner = SimulatesLocally,
                 BaseRotation = _cycleBaseRotation,
-                Version = STATE_VERSION
+                Version = STATE_VERSION,
+                updatedBy = UpdatedBy
             }.Stamp(_environmentId);              // environmentId + fresh updatedAt for the HTTP contract
         }
 
@@ -578,18 +770,48 @@ namespace Meta
         {
             if (state.Version <= 0) state.Version = STATE_VERSION;   // tolerate default-initialised payloads
 
-            // Speed only ever comes from the owner snapshot; 0 means "frozen day/night".
-            if (state.RotationSpeed >= 0f) RotationSpeed = state.RotationSpeed;
+            // Speed policy: a snapshot may only CARRY the owner's seated pacing - it must never
+            // overwrite the scene design. A persisted/demo speed outside the watchable band
+            // (e.g. a stale 200 deg/s = a ~1.8 s "day") is IGNORED: the component keeps its
+            // scene/prefab value (~2 deg/s). Nothing is clamped into a fake 12; the next autosave
+            // (or any ON/OFF toggle) writes the design speed back into the store, so the store
+            // self-heals to the authored value. Direct runtime setters stay unclamped by design.
+            if (state.RotationSpeed >= 0f)
+            {
+                if (state.RotationSpeed >= MinRestoredSpeed && state.RotationSpeed <= MaxRestoredSpeed)
+                {
+                    RotationSpeed = state.RotationSpeed;
+                }
+                else if (!_persistSpeedWarned)
+                {
+                    _persistSpeedWarned = true;
+                    Debug.LogWarning($"[Meta_DayNightCycle] Ignored unsafe persisted rotation speed " +
+                                     $"{state.RotationSpeed:F2} deg/s (watchable band {MinRestoredSpeed:F2}..{MaxRestoredSpeed:F2}) " +
+                                     $"- keeping the scene-authored value {RotationSpeed:F2}. " +
+                                     "Next autosave writes the design speed back into the store; " +
+                                     "Tools/Meta/DayNight/Clear Stored Day-Night clears stale entries.");
+                }
+            }
+
+            // Time01 and the cycle base are DATA even while the cycle is OFF: restore them so the
+            // next ON resumes at the saved spot instead of jumping back to the scene's serialized 0.
+            // (The lighting itself is still restored to the cached scene look in the OFF branch.)
+            _time01 = Mathf.Repeat(state.Time01, 1f);
+            if (state.BaseRotation != Quaternion.identity) _cycleBaseRotation = state.BaseRotation;
 
             if (state.CycleRunning)
             {
                 // Local bootstrap: sun, disc, shadow config, RenderSettings.sun. Runs once.
-                EnsureCycleEnvironment();
+                if (!EnsureCycleEnvironment())
+                {
+                    IsEnabled = false;
+                    ResetToDefault();
+                    ResetSaveBaseline();
+                    return;
+                }
 
                 // The owner owns the canonical time -> rotation mapping; adopt it so a visitor on a
                 // different scene still derives the exact same sun orientation.
-                if (state.BaseRotation != Quaternion.identity) _cycleBaseRotation = state.BaseRotation;
-
                 IsEnabled = true;
                 ApplyEnvironment(state.Time01, Time.deltaTime, snap);
             }
@@ -641,7 +863,14 @@ namespace Meta
         /// </summary>
         public void Tick(float deltaTime)
         {
-            if (Sun == null && !ResolveSunSilent()) return;
+            if (!ResolveSunSilent())
+            {
+                // The cycle cannot render without a sun. Report OFF instead of leaving a lying
+                // "ON" label next to frozen lighting.
+                IsEnabled = false;
+                ResetToDefault();
+                return;
+            }
 
             // Absolute time is the source of truth; rotation is DERIVED, so it never drifts.
             _time01 = Mathf.Repeat(_time01 + (RotationSpeed / 360f) * deltaTime, 1f);
@@ -656,6 +885,11 @@ namespace Meta
         private void ApplyEnvironment(float time01, float deltaTime, bool snapRotation)
         {
             _time01 = Mathf.Repeat(time01, 1f);
+
+            // Sky phase FIRST, before the Sun guard: the sky matches the clock even where the
+            // directional light is missing (visitors on half-rigged copies, a deleted sun...).
+            UpdateSkyPhase(_time01);
+
             if (Sun == null) return;
 
             // 1) Rotation. Owner snaps (exact, drift free); visitors chase small corrections smoothly.
@@ -708,15 +942,15 @@ namespace Meta
         /// <summary>Local one-time bootstrap: sun reference, disc, shadows, RenderSettings.sun.</summary>
         private bool EnsureCycleEnvironment()
         {
-            if (_environmentReady && Sun != null) return true;   // snapshots must stay cheap
+            if (_environmentReady && IsUsableSun(Sun)) return true;   // snapshots must stay cheap
 
             ResolveSun();
-            if (Sun == null)
+            if (!IsUsableSun(Sun))
             {
                 if (!_ownerDeniedLogged)
                 {
                     _ownerDeniedLogged = true;
-                    Debug.LogWarning("[Meta_DayNightCycle] Cannot run the cycle - Sun is null.");
+                    Debug.LogWarning("[Meta_DayNightCycle] Cannot run the cycle - no enabled directional Sun.");
                 }
                 return false;
             }
@@ -728,7 +962,9 @@ namespace Meta
             // _time01 the session is currently at.
             _cycleBaseRotation = Sun.transform.rotation * Quaternion.AngleAxis(-_time01 * 360f, CycleAxis);
 
-            if (DayNightSkybox != null) RenderSettings.skybox = DayNightSkybox;
+            // Phase sky owns the skybox when configured (the legacy fixed DayNightSkybox becomes
+            // the fallback for empty phase slots); with everything empty the scene sky is kept.
+            UpdateSkyPhase(_time01);
 
             // A Directional Light is invisible on its own - always give the player a real sun object.
             EnsureVisibleSun();
@@ -743,19 +979,226 @@ namespace Meta
             return true;
         }
 
+        // =====================================================================
+        // Skybox by clock phase - Day / Dusk / Night material swap
+        // =====================================================================
+
+        /// <summary>True when the phase sky (not the fixed one) owns RenderSettings.skybox.</summary>
+        public bool HasPhaseSky =>
+            ApplySkybox && (SkyDay != null || SkyDusk != null || SkyNight != null);
+
+        /// <summary>
+        /// Material for the clock phase at <paramref name="time01"/> (0 = midnight, 0.5 = noon):
+        /// DAY = [DayStart01, DuskStart01), DUSK = [DuskStart01, NightStart01), NIGHT = the rest.
+        /// Thresholds are clamped in order, so unordered Inspector values still give clean bands.
+        /// An empty slot falls back to the fixed <see cref="DayNightSkybox"/>; both empty return
+        /// null and the caller keeps the currently assigned sky (the sky is never unset mid-run).
+        /// </summary>
+        public Material ResolvePhaseSky(float time01)
+        {
+            if (!ApplySkybox) return null;
+
+            float dayStart = Mathf.Clamp01(DayStart01);
+            float duskStart = Mathf.Max(dayStart, Mathf.Clamp01(DuskStart01));
+            float nightStart = Mathf.Max(duskStart, Mathf.Clamp01(NightStart01));
+
+            time01 = Mathf.Repeat(time01, 1f);
+            Material phase;
+            if (time01 >= dayStart && time01 < duskStart) phase = SkyDay;
+            else if (time01 >= duskStart && time01 < nightStart) phase = SkyDusk;
+            else phase = SkyNight;
+
+            return phase != null ? phase : DayNightSkybox;
+        }
+
+        /// <summary>
+        /// Applies the clock's phase sky to RenderSettings.skybox through pre-faded RUNTIME copies:
+        /// the assigned material changes only when the phase band changes, and its _Exposure sinks
+        /// to black approaching a real boundary and rises again after it - a STATELESS pure
+        /// function of time01, so owner ticks and visitor network jumps all land inside the
+        /// window without accumulated blend state, and shared user assets are never mutated.
+        /// Called from <see cref="ApplyEnvironment"/>, which funnels BOTH the owner Tick and
+        /// visitor ApplyState snapshots through it, so every peer swaps at the same clock phase.
+        /// Materials are never destroyed here - only the reference is swapped.
+        /// </summary>
+        private void UpdateSkyPhase(float time01)
+        {
+            // Phase system disabled: keep ONLY the legacy fixed-sky behavior (hard assign, no blend).
+            if (!ApplySkybox)
+            {
+                if (DayNightSkybox != null && DayNightSkybox != _appliedSkyMaterial)
+                {
+                    _appliedSkyMaterial = DayNightSkybox;
+                    RenderSettings.skybox = DayNightSkybox;
+                }
+                return;
+            }
+
+            time01 = Mathf.Repeat(time01, 1f);
+            Material shared = ResolvePhaseSky(time01);
+            if (shared == null) return;   // no slot for this phase and no fixed sky - keep previous
+
+            Material next = EnsureSkyRuntimeInstance(shared);
+            if (next == null) return;
+
+            if (next != _appliedSkyMaterial)
+            {
+                _appliedSkyMaterial = next;
+                RenderSettings.skybox = next;
+                if (EnableLog)
+                    Debug.Log($"[Meta_DayNightCycle] Sky phase -> '{shared.name}' (Time01={time01:F3})");
+            }
+
+            // Blend curve: full target at the window edge, easing down to SkyBlendFloor × target at
+            // the boundary - the swap lands on the softened low point instead of a black frame, so
+            // the transition reads as a real sunset fade-in rather than a cut-to-black trick.
+            ApplySkyBlendExposure(next, shared, NearestPhaseBlendWeight(time01, EffectiveBlendHalf01()));
+        }
+
+        private const string SkyExposureProperty = "_Exposure";   // Skybox/Cubemap and friends
+
+        /// <summary>
+        /// Blend window half-width in clock units: half of <see cref="SkyBlendSeconds"/>, converted
+        /// by the current day length (360 deg / RotationSpeed) so recorded seconds stay honest
+        /// while day speed changes live.
+        /// </summary>
+        private float EffectiveBlendHalf01()
+        {
+            float daySeconds = 360f / Mathf.Max(0.01f, RotationSpeed);
+            return Mathf.Clamp01(SkyBlendSeconds * 0.5f / Mathf.Max(1f, daySeconds));
+        }
+
+        /// <summary>
+        /// 0..1 blend weight of the NEAREST phase boundary whose two sides resolve to DIFFERENT
+        /// materials. Invisible boundaries (same cubemap on both sides - e.g. a night band that
+        /// wraps past midnight) are skipped, so the sky is never darkened for nothing. A pure
+        /// function of time01: two boundaries close together simply resolve to the nearer one,
+        /// which keeps the dip continuous and prevents overlapping double-darkening.
+        /// </summary>
+        private float NearestPhaseBlendWeight(float time01, float blendHalf01)
+        {
+            if (!SmoothSkyTransitions || blendHalf01 <= 0.00001f) return 0f;
+
+            float bestW = 0f;
+            ConsiderPhaseEdge(time01, blendHalf01, Mathf.Clamp01(DayStart01), ref bestW);
+            ConsiderPhaseEdge(time01, blendHalf01,
+                Mathf.Max(Mathf.Clamp01(DayStart01), Mathf.Clamp01(DuskStart01)), ref bestW);
+            ConsiderPhaseEdge(time01, blendHalf01,
+                Mathf.Max(Mathf.Max(Mathf.Clamp01(DayStart01), Mathf.Clamp01(DuskStart01)), Mathf.Clamp01(NightStart01)), ref bestW);
+            return bestW;
+        }
+
+        /// <summary>Feed one boundary into the nearest-edge max. Skipped when both sides pick the
+        /// same resolved material (no visible change there).</summary>
+        private void ConsiderPhaseEdge(float time01, float blendHalf01, float edge, ref float bestW)
+        {
+            const float eps = 0.0005f;
+            Material left = ResolvePhaseSky(Mathf.Repeat(edge - eps, 1f));
+            Material right = ResolvePhaseSky(Mathf.Repeat(edge + eps, 1f));
+            if (left == null || right == null || left == right) return;
+
+            float dist = Mathf.Abs(Mathf.Repeat(time01 - edge + 0.5f, 1f) - 0.5f);
+            if (dist < blendHalf01)
+            {
+                float w = 1f - dist / blendHalf01;
+                if (w > bestW) bestW = w;
+            }
+        }
+
+        /// <summary>Runtime copy of a shared sky material - the ONLY thing _Exposure is tweened on.
+        /// Created once per shared material and reused; the user's asset is never mutated.</summary>
+        private Material EnsureSkyRuntimeInstance(Material shared)
+        {
+            if (shared == null) return null;
+            if (_skyInstances.TryGetValue(shared, out Material cached) && cached != null) return cached;
+
+            var copy = new Material(shared) { name = $"{shared.name} (Meta blend)" };
+            _skyInstances[shared] = copy;
+            _skyExposureTargets[shared] = copy.HasProperty(SkyExposureProperty)
+                ? copy.GetFloat(SkyExposureProperty)
+                : 1f;
+            if (EnableLog)
+                Debug.Log($"[Meta_DayNightCycle] Sky blend copy created for '{shared.name}' (target exposure {_skyExposureTargets[shared]:F2})");
+            return copy;
+        }
+
+        /// <summary>Drives the copy's _Exposure along the blend curve: full target at the window
+        /// edge, easing down to <see cref="SkyBlendFloor"/> × target at the boundary - never to
+        /// zero, so dusk stays warm and the night cubemap (stars) stays readable. Shaders without
+        /// _Exposure silently keep the hard swap.</summary>
+        private void ApplySkyBlendExposure(Material instance, Material shared, float blendWeight)
+        {
+            if (instance == null || shared == null) return;
+            if (!instance.HasProperty(SkyExposureProperty)) return;
+
+            if (!_skyExposureTargets.TryGetValue(shared, out float target))
+                _skyExposureTargets[shared] = target = instance.GetFloat(SkyExposureProperty);
+
+            float value = target * Mathf.Lerp(1f, Mathf.Clamp01(SkyBlendFloor), Mathf.SmoothStep(0f, 1f, blendWeight));
+            if (Mathf.Abs(instance.GetFloat(SkyExposureProperty) - value) > 0.002f)
+                instance.SetFloat(SkyExposureProperty, value);
+        }
+
+        /// <summary>Drops every runtime blend copy - called from every ResetToDefault path, so a
+        /// stopped cycle can never leave instanced materials behind (no leaks across long runs).</summary>
+        private void DestroyPhaseSkyRuntime()
+        {
+            foreach (var pair in _skyInstances)
+            {
+                if (pair.Value != null) SafeDestroy(pair.Value);
+            }
+            _skyInstances.Clear();
+            _skyExposureTargets.Clear();
+            _appliedSkyMaterial = null;
+        }
+
+        /// <summary>Short status phrase for cards: Day / Dusk / Night, plus the blend percentage
+        /// while inside a transition window (e.g. "dusk (blending 42%)").</summary>
+        public string DescribeSkyPhase(float time01)
+        {
+            if (!ApplySkybox) return "slots off";
+            if (!HasPhaseSky) return "slots empty";
+
+            time01 = Mathf.Repeat(time01, 1f);
+            float dayStart = Mathf.Clamp01(DayStart01);
+            float duskStart = Mathf.Max(dayStart, Mathf.Clamp01(DuskStart01));
+            float nightStart = Mathf.Max(duskStart, Mathf.Clamp01(NightStart01));
+
+            string band = time01 >= dayStart && time01 < duskStart ? "day"
+                        : time01 >= duskStart && time01 < nightStart ? "dusk"
+                        : "night";
+
+            float weight = NearestPhaseBlendWeight(time01, EffectiveBlendHalf01());
+            return weight > 0.02f
+                ? $"{band} (blending {Mathf.RoundToInt(weight * 100)}%)"
+                : band;
+        }
+
         /// <summary>ResolveSun without the warning spam, for the per-frame tick.</summary>
         private bool ResolveSunSilent()
         {
-            if (Sun != null) return true;
+            if (IsUsableSun(Sun)) return true;
             ResolveSun();
-            if (Sun != null) EnsureCycleEnvironment();
-            return Sun != null;
+            if (IsUsableSun(Sun)) EnsureCycleEnvironment();
+            return IsUsableSun(Sun);
         }
 
         private void ApplyToggle()
         {
-            if (IsEnabled) { if (EnsureCycleEnvironment()) Tick(0f); }
-            else ResetToDefault();
+            if (!IsEnabled)
+            {
+                ResetToDefault();
+                return;
+            }
+
+            if (!EnsureCycleEnvironment())
+            {
+                IsEnabled = false;      // fail closed: status must never say ON with frozen lighting
+                ResetToDefault();
+                return;
+            }
+
+            Tick(0f);
         }
 
         // =====================================================================
@@ -1011,9 +1454,14 @@ namespace Meta
 
             float elevation = Sun != null ? Vector3.Dot(Sun.transform.forward, Vector3.up) : 1f;
 
-            // Hide below the horizon unless the user wants a moon.
+            // Hide below the horizon unless the user wants a moon. The old code zeroed the
+            // horizon unconditionally, which made the visible sun disc permanently hidden in
+            // every scene that kept ShowDiscAtNight off (the default, including the Lobby).
             float horizon = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.12f, 0.02f, elevation));
-            if (!ShowDiscAtNight) horizon = 0f;
+            if (ShowDiscAtNight)
+                horizon = Mathf.Max(horizon, 0.25f);   // moon-like disc continues below the horizon
+            else if (elevation <= 0f)
+                horizon = 0f;                          // hide below the horizon
 
             if (horizon <= 0.001f)
             {
@@ -1239,7 +1687,7 @@ namespace Meta
                 RenderSettings.fogColor = Color.Lerp(AmbientNightColor, AmbientDayColor, dayFactor);
             }
 
-            if (!CreateGradientSky || DayNightSkybox != null) return;
+            if (!CreateGradientSky || HasPhaseSky || DayNightSkybox != null) return;
 
             if (_createdSkyMaterial == null)
             {
@@ -1292,6 +1740,7 @@ namespace Meta
 
             RenderSettings.sun = _defaultWasRenderSettingsSun ? _defaultRenderSettingsSun : null;
             RenderSettings.skybox = _defaultSkybox;
+            DestroyPhaseSkyRuntime();   // blend copies die AFTER the original sky is back - no dangling refs
             RenderSettings.ambientIntensity = _defaultAmbientIntensity;
             RenderSettings.ambientSkyColor = _defaultAmbientSkyColor;
 

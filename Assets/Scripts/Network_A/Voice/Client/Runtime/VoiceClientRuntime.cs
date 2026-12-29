@@ -20,6 +20,8 @@ namespace Network_A.Voice.Client.Runtime
         private const ulong InboundMediaMaxAgeMs = 200;
         private const ulong InboundMediaTransportMaxAgeMs = 1000;
         private const string VoiceNotEligibleReason = "voice_not_eligible_mic_and_speaker_off";
+        private const int VoiceMaxAuthAttempts = 2;
+        private const int VoiceAuthCodeAccessTokenExpired = 4;
 
         private readonly ConcurrentQueue<ReceivedTransportPacket> receivedPackets =
             new ConcurrentQueue<ReceivedTransportPacket>();
@@ -51,6 +53,8 @@ namespace Network_A.Voice.Client.Runtime
         private uint previousLastReceivedSequence;
         private uint previousLastPublishedSequence;
         private TaskCompletionSource<bool> authenticationCompletion;
+        private int authenticationFailureCode;
+        private string lastRejectedExpiredAccessToken = string.Empty;
         private TaskCompletionSource<bool> transportDisconnectCompletion;
         private Task<bool> gracefulDisconnectTask;
         private Task<bool> playerUnavailableDisconnectTask;
@@ -175,76 +179,185 @@ namespace Network_A.Voice.Client.Runtime
                 return false;
             }
 
+            // This token was already rejected with AUTH_RESULT code 4 and cannot become
+            // valid again; wait until refresh or a new login stores a different token.
+            if (string.Equals(accessToken, lastRejectedExpiredAccessToken, StringComparison.Ordinal))
+            {
+                Debug.Log(
+                    "VOICE_CLIENT_AUTH_EXPIRED_WAIT=PASS" +
+                    " | reason=same_rejected_access_token" +
+                    " | refreshHandledByAuthFlow=true");
+                return false;
+            }
+
             connecting = true;
 
             try
             {
-                if (transport != null)
+                int authAttempt = 1;
+                string attemptAccessToken = accessToken;
+
+                while (true)
                 {
-                    await CloseExistingTransportBeforeFreshConnectAsync(
-                        "replace_transport_before_connect",
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (shuttingDown || runtimeResourcesDisposed) return false;
+                    if (!MetaverseNetworkClient.isReady) return false;
+
+                    if (transport != null)
+                    {
+                        await CloseExistingTransportBeforeFreshConnectAsync(
+                            "replace_transport_before_connect",
+                            cancellationToken);
+                    }
+
+                    transport = VoiceClientTransportFactory.CreateForCurrentPlatform();
+                    transport.PacketReceived += HandleTransportPacket;
+                    transport.Failed += HandleFailure;
+                    transport.Disconnected += HandleTransportDisconnected;
+
+                    outgoingSequence = 0;
+                    lastReceivedSequence = 0;
+                    firstVoiceFrameSendLogged = false;
+                    inboundMediaFreshnessGuard.Reset();
+                    Interlocked.Exchange(ref authenticationFailureCode, 0);
+                    authenticationCompletion = new TaskCompletionSource<bool>();
+
+                    string endpoint = ResolveEndpoint();
+                    bool connected = await transport.ConnectAsync(endpoint, cancellationToken);
+                    if (!connected)
+                    {
+                        await CloseTransportAfterFailedConnectAsync("transport_connect_failed");
+                        return false;
+                    }
+
+                    if (!MetaverseNetworkClient.isReady)
+                    {
+                        await CloseTransportAfterFailedConnectAsync("player_not_ready_after_voice_transport_connect");
+                        return false;
+                    }
+
+                    byte[] authPayload = VoiceClientControlPayload.EncodeAuthRequest(
+                        ResolvePlatform(),
+                        attemptAccessToken,
+                        roomId,
+                        userId,
+                        clientInstanceId,
+                        Application.version);
+
+                    bool sent = await SendEnvelopeAsync(
+                        VoiceClientMessageType.AuthRequest,
+                        VoiceClientMessageFlags.AckRequired,
+                        VoiceClientEnvelope.EmptyUuid,
+                        VoiceClientEnvelope.EmptyUuid,
+                        authPayload,
                         cancellationToken);
-                }
 
-                transport = VoiceClientTransportFactory.CreateForCurrentPlatform();
-                transport.PacketReceived += HandleTransportPacket;
-                transport.Failed += HandleFailure;
-                transport.Disconnected += HandleTransportDisconnected;
+                    if (!sent)
+                    {
+                        await CloseTransportAfterFailedConnectAsync("auth_request_send_failed");
+                        return false;
+                    }
 
-                outgoingSequence = 0;
-                lastReceivedSequence = 0;
-                firstVoiceFrameSendLogged = false;
-                inboundMediaFreshnessGuard.Reset();
-                authenticationCompletion = new TaskCompletionSource<bool>();
+                    StatusChanged?.Invoke("VOICE_CLIENT_AUTH_SENT");
 
-                string endpoint = ResolveEndpoint();
-                bool connected = await transport.ConnectAsync(endpoint, cancellationToken);
-                if (!connected)
-                {
-                    await CloseTransportAfterFailedConnectAsync("transport_connect_failed");
-                    return false;
-                }
+                    Task timeout = Task.Delay(10000, cancellationToken);
+                    Task completed = await Task.WhenAny(authenticationCompletion.Task, timeout);
+                    bool authenticated = completed == authenticationCompletion.Task && await authenticationCompletion.Task;
 
-                if (!MetaverseNetworkClient.isReady)
-                {
-                    await CloseTransportAfterFailedConnectAsync("player_not_ready_after_voice_transport_connect");
-                    return false;
-                }
+                    if (authenticated)
+                    {
+                        lastRejectedExpiredAccessToken = string.Empty;
+                        return true;
+                    }
 
-                byte[] authPayload = VoiceClientControlPayload.EncodeAuthRequest(
-                    ResolvePlatform(),
-                    accessToken,
-                    roomId,
-                    userId,
-                    clientInstanceId,
-                    Application.version);
+                    // A transport close event can arrive on a background thread before the
+                    // main-thread Update loop drains an already received AUTH_RESULT.
+                    DrainPendingPacketsDuringConnect();
 
-                bool sent = await SendEnvelopeAsync(
-                    VoiceClientMessageType.AuthRequest,
-                    VoiceClientMessageFlags.AckRequired,
-                    VoiceClientEnvelope.EmptyUuid,
-                    VoiceClientEnvelope.EmptyUuid,
-                    authPayload,
-                    cancellationToken);
-
-                if (!sent)
-                {
-                    await CloseTransportAfterFailedConnectAsync("auth_request_send_failed");
-                    return false;
-                }
-
-                StatusChanged?.Invoke("VOICE_CLIENT_AUTH_SENT");
-
-                Task timeout = Task.Delay(10000, cancellationToken);
-                Task completed = await Task.WhenAny(authenticationCompletion.Task, timeout);
-                bool authenticated = completed == authenticationCompletion.Task && await authenticationCompletion.Task;
-
-                if (!authenticated)
-                {
+                    int failureCode = Volatile.Read(ref authenticationFailureCode);
                     await CloseTransportAfterFailedConnectAsync("auth_failed_or_timeout");
-                }
 
-                return authenticated;
+                    // Only the structured server AUTH_RESULT code 4 triggers token refresh.
+                    if (failureCode != VoiceAuthCodeAccessTokenExpired)
+                    {
+                        return false;
+                    }
+
+                    lastRejectedExpiredAccessToken = attemptAccessToken;
+
+                    if (authAttempt >= VoiceMaxAuthAttempts)
+                    {
+                        Debug.LogWarning(
+                            "VOICE_CLIENT_AUTH_EXPIRED_RETRY=STOP" +
+                            " | reason=attempt_limit" +
+                            " | code=4" +
+                            " | attempts=" + authAttempt);
+
+                        return false;
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (shuttingDown || runtimeResourcesDisposed) return false;
+                    if (!MetaverseNetworkClient.isReady) return false;
+
+                    Debug.Log(
+                        "VOICE_CLIENT_AUTH_EXPIRED_REFRESH=START" +
+                        " | code=4" +
+                        " | attempt=" + authAttempt);
+
+                    bool refreshed;
+                    try
+                    {
+                        refreshed = await AuthRefreshManager.Refresh();
+                    }
+                    catch (Exception exception)
+                    {
+                        Debug.LogWarning(
+                            "VOICE_CLIENT_AUTH_EXPIRED_REFRESH=FAIL" +
+                            " | reason=exception" +
+                            " | detail=" + exception.Message);
+
+                        refreshed = false;
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (shuttingDown || runtimeResourcesDisposed) return false;
+                    if (!MetaverseNetworkClient.isReady) return false;
+
+                    if (!refreshed)
+                    {
+                        Debug.LogWarning(
+                            "VOICE_CLIENT_AUTH_EXPIRED_REFRESH=FAIL" +
+                            " | reason=refresh_failed" +
+                            " | code=4" +
+                            " | retryStopped=true");
+
+                        return false;
+                    }
+
+                    string refreshedAccessToken = Safe(SecureTokenStorage.GetAccessToken());
+                    if (refreshedAccessToken.Length == 0 ||
+                        string.Equals(refreshedAccessToken, attemptAccessToken, StringComparison.Ordinal))
+                    {
+                        Debug.LogWarning(
+                            "VOICE_CLIENT_AUTH_EXPIRED_REFRESH=FAIL" +
+                            " | reason=" +
+                            (refreshedAccessToken.Length == 0 ? "access_token_empty" : "access_token_unchanged") +
+                            " | code=4" +
+                            " | retryStopped=true");
+
+                        return false;
+                    }
+
+                    Debug.Log(
+                        "VOICE_CLIENT_AUTH_EXPIRED_REFRESH=PASS" +
+                        " | code=4" +
+                        " | retryWithFreshToken=True" +
+                        " | nextAttempt=" + (authAttempt + 1));
+
+                    authAttempt++;
+                    attemptAccessToken = refreshedAccessToken;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -338,6 +451,11 @@ namespace Network_A.Voice.Client.Runtime
             failedTransport.Failed -= HandleFailure;
             failedTransport.Disconnected -= HandleTransportDisconnected;
 
+            // Discard anything left from the failed attempt so a stale AUTH_RESULT can
+            // never be applied to the next attempt.
+            while (receivedPackets.TryDequeue(out _)) { }
+            Interlocked.Exchange(ref pendingInboundMediaPackets, 0);
+
             try
             {
                 if (failedTransport.IsConnected)
@@ -360,6 +478,22 @@ namespace Network_A.Voice.Client.Runtime
             }
 
             Debug.Log("VOICE_CLIENT_FAILED_CONNECT_TRANSPORT_CLOSED=PASS | source=" + safeReason);
+        }
+
+        //* این تابع بسته‌های صف‌شده پیش از پایان تلاش اتصال را همان‌جا پردازش می‌کند تا AUTH_RESULT دریافت‌شده از دست نرود.
+        private void DrainPendingPacketsDuringConnect()
+        {
+            while (receivedPackets.TryDequeue(out ReceivedTransportPacket received))
+            {
+                if (received.IsMedia)
+                {
+                    Interlocked.Decrement(ref pendingInboundMediaPackets);
+                    continue;
+                }
+
+                try { ProcessPacket(received.Packet); }
+                catch (Exception exception) { HandleFailure("Voice packet failed: " + exception.Message); }
+            }
         }
 
         //* این تابع خروج عمدی Voice را فقط یک‌بار اجرا می‌کند و نتیجه همان اجرای مشترک را به همه فراخوان‌ها برمی‌گرداند.
@@ -399,6 +533,44 @@ namespace Network_A.Voice.Client.Runtime
                     cancellationToken);
 
                 return playerUnavailableDisconnectTask;
+            }
+        }
+
+        // The explicit user recovery button must never send a terminal Voice DISCONNECT.
+        // Reuse the existing transport-closed cleanup and resume state; do not
+        // change the automatic reconnect event handler or server session lifecycle.
+        public async Task<bool> RestartVoiceTransportForManualRecoveryAsync(string reason)
+        {
+            if (shuttingDown || runtimeResourcesDisposed || connecting ||
+                IsDisconnecting || !MetaverseNetworkClient.isReady)
+            {
+                Debug.LogWarning("VOICE_CLIENT_MANUAL_REBUILD=SKIPPED | reason=runtime_not_ready");
+                return false;
+            }
+
+            string safeReason = "manual_voice_rebuild_" + Safe(reason);
+            try
+            {
+                IVoiceClientTransport oldTransport = transport;
+                if (oldTransport != null)
+                    await CloseDetachedTransportAsync(oldTransport, safeReason);
+
+                // The detached transport has no Disconnected listener: call the
+                // same existing cleanup path once, with transport already null.
+                HandleTransportDisconnected(safeReason);
+
+                bool localResetComplete = !IsAuthenticated && transport == null;
+                Debug.Log("VOICE_CLIENT_MANUAL_REBUILD=" +
+                    (localResetComplete ? "PASS" : "FAIL") +
+                    " | protocolDisconnectSent=False" +
+                    " | roomExit=False" +
+                    " | resumesPreviousConnection=True");
+                return localResetComplete;
+            }
+            catch (Exception exception)
+            {
+                Debug.LogError("VOICE_CLIENT_MANUAL_REBUILD=FAIL | detail=" + exception.Message);
+                return false;
             }
         }
 
@@ -1425,6 +1597,7 @@ namespace Network_A.Voice.Client.Runtime
             VoiceClientAuthResult result = VoiceClientControlPayload.DecodeAuthResult(envelope.Payload);
             if (!result.Success)
             {
+                Interlocked.Exchange(ref authenticationFailureCode, result.Code);
                 authenticationCompletion?.TrySetResult(false);
                 HandleFailure("Voice authentication failed: " + result.Code + " | " + result.Message);
                 return;
@@ -1555,6 +1728,13 @@ namespace Network_A.Voice.Client.Runtime
         private async void HandleTransportDisconnected(string reason)
         {
             transportDisconnectCompletion?.TrySetResult(true);
+
+            // ConnectAsync owns transport and state cleanup until the current attempt ends.
+            if (connecting)
+            {
+                authenticationCompletion?.TrySetResult(false);
+                return;
+            }
 
             string reconnectVoiceConnectionId = voiceConnectionId;
             uint reconnectLastReceivedSequence = lastReceivedSequence;

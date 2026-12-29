@@ -16,6 +16,9 @@ namespace Network_A.GameIntegration.Movement
         public long sentAtMs;
         public long receivedAtMs;
 
+        public string avatarId = string.Empty;
+        public string avatarRev = string.Empty;
+
         //* بررسی می‌کند اسنپ‌شات حداقل شناسه پلیر و زمان دریافت معتبر داشته باشد.
         public bool IsValid()
         {

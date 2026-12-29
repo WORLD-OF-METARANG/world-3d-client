@@ -55,16 +55,39 @@ namespace Meta.Tools
             Transform panel = null;
             foreach (var c in canvases)
             {
-                var t = c.transform.Find("Meta_MiniMap_Controls");
-                if (t != null) { panel = t; break; }
+                try {
+                    Transform t = c.transform.Find("Meta_MiniMap_Controls");
+                    if (t == null) t = c.transform.Find("Meta_MiniMap_ControlPanel");
+                    if (t != null) { panel = t; break; }
+                } catch { /* skip destroyed canvas */ }
             }
             if (panel == null) return;
 
-            _toggleButton = panel.Find("Toggle Radar")?.GetComponent<Button>();
-            _zoomInButton = panel.Find("Zoom +")?.GetComponent<Button>();
-            _zoomOutButton = panel.Find("Zoom -")?.GetComponent<Button>();
-            _spawnPlayerButton = panel.Find("Fake Player")?.GetComponent<Button>();
-            _simulateRespawnButton = panel.Find("Respawn")?.GetComponent<Button>();
+            try {
+                Button toggle = panel.Find("Toggle Radar")?.GetComponent<Button>();
+                if (toggle == null) toggle = panel.Find("PrimaryRow/ON")?.GetComponent<Button>();
+                _toggleButton = toggle;
+            } catch { }
+
+            try {
+                Button zin = panel.Find("Zoom +")?.GetComponent<Button>();
+                if (zin == null) zin = panel.Find("SecondaryRow/Zoom In")?.GetComponent<Button>();
+                _zoomInButton = zin;
+            } catch { }
+
+            try {
+                Button zout = panel.Find("Zoom -")?.GetComponent<Button>();
+                if (zout == null) zout = panel.Find("SecondaryRow/Zoom Out")?.GetComponent<Button>();
+                _zoomOutButton = zout;
+            } catch { }
+
+            try {
+                _spawnPlayerButton = panel.Find("Fake Player")?.GetComponent<Button>();
+            } catch { }
+
+            try {
+                _simulateRespawnButton = panel.Find("Respawn")?.GetComponent<Button>();
+            } catch { }
         }
 
         private void ConnectButtons()

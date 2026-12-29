@@ -13,6 +13,7 @@ namespace Network_A.Voice.Client.Playback
         private const long ArrivalBase100Ns = 10000000L;
 
         // این تابع پس از بارگذاری نخستین صحنه فقط در صورت وجود آرگومان آزمایش، نمونه مستقل فاز ۸ را ایجاد می کند و به مسیر صوت اصلی دست نمی زند.
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Bootstrap()
         {
@@ -22,6 +23,7 @@ namespace Network_A.Voice.Client.Playback
             DontDestroyOnLoad(root);
             root.AddComponent<VoiceOpusPacketLossRecoveryProbe>();
         }
+#endif
 
         // این تابع آرگومان خط فرمان را بررسی می کند تا آزمایش فاز ۸ در اجرای معمولی برنامه هیچ فعالیتی نداشته باشد.
         private static bool HasProbeArgument()

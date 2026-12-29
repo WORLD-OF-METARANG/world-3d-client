@@ -6,7 +6,7 @@ using UnityEngine;
 
 namespace Network_A.Voice.Client.Playback
 {
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+#if (UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN) && (UNITY_EDITOR || DEVELOPMENT_BUILD)
     internal sealed class VoiceAdaptiveJitterBufferProbe : MonoBehaviour
     {
         private const string ProbeArgument = "--vme2-phase7-jitter-test";

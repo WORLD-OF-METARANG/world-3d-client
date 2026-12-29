@@ -100,7 +100,12 @@ namespace Network_A.GameServer.Gameplay
 
                 vx = message.vx,
                 vy = message.vy,
-                vz = message.vz
+                vz = message.vz,
+
+                // --- BEGIN Issue23 / SkinAvatar_Net (NEW) ---
+                avatarCode = message.avatarCode,
+                avatarRev = message.avatarRev
+                // --- END Issue23 / SkinAvatar_Net (NEW) ---
             };
 
             lock (syncLock)
@@ -437,6 +442,11 @@ namespace Network_A.GameServer.Gameplay
         public float vx;
         public float vy;
         public float vz;
+
+        // --- BEGIN Issue23 / SkinAvatar_Net (NEW) ---
+        public string avatarCode = string.Empty;
+        public string avatarRev = string.Empty;
+        // --- END Issue23 / SkinAvatar_Net (NEW) ---
 
         public Vector3 Position
         {

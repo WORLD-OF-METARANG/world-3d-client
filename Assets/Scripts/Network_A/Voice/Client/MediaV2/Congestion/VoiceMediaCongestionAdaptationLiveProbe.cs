@@ -26,6 +26,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
         private int pongCount;
         private int appliedProfiles;
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Bootstrap()
         {
@@ -34,6 +35,7 @@ namespace Network_A.Voice.Client.MediaV2.Congestion
             DontDestroyOnLoad(target);
             target.AddComponent<VoiceMediaCongestionAdaptationLiveProbe>();
         }
+#endif
 
         // این تابع آزمون زنده را در مسیر مستقل رسانه اجرا و در پایان همه منابع آزمایشی را آزاد می کند.
         private async void Awake()

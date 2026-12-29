@@ -52,6 +52,10 @@ namespace Meta
         private bool _clipProbeValid;
         private bool _hadValidTarget;
         private Light _radarBoostLight;
+        // Only release/destroy a RenderTexture THIS component allocated. A scene-serialized or
+        // RawImage-owned RT is borrowed: destroying it would blank the panel and, when it is a
+        // project asset, break other users of the same texture.
+        private bool _ownsMiniMapRenderTexture;
 
         [Header("Zoom Settings")]
         public float ZoomSpeed = 50f;
@@ -95,9 +99,12 @@ namespace Meta
         private bool _settingsReady;              // true once Start wired the rig
         private bool _citizenSettingsRestored;    // one restore per citizen + environment
         private bool _warnedMissingCamera;
+        private bool _warnedHttpCitizenStoreWithoutBaseUrl;
+        private bool _loggedBootState;
         private float _lastResolveAttemptAt = -999f;
         private bool _applyingSettings;     // true while ApplySettings drives ToggleMiniMap
         private int _citizenRestoreRequestId;   // bumped when ids change; stale HTTP responses are dropped
+        private int _citizenRadarActionVersion; // bumped by explicit ON/OFF; a late HTTP load is dropped
         private bool _restoreSkippedLogged;     // one "restore skipped" line per citizen + place
 
         // ---- Store plumbing (citizen settings) ----
@@ -204,23 +211,43 @@ namespace Meta
             // radar is already in the right state when the player spawns. This does NOT touch Target
             // resolution - the G7 -> Local_Player chain below is unchanged.
             _settingsReady = true;
+
+            // DEFAULT-OFF is enforced BEFORE any restore, unconditionally. The HTTP store answers
+            // asynchronously: a scene serialized with IsEnabled=1 must stay hidden while that
+            // request is in flight instead of showing the radar until the callback lands. A stored
+            // radarEnabled=true still turns it back on once the real answer arrives.
+            EnforceDefaultOff(out bool sceneHadEnabled);
+
             if (!string.IsNullOrEmpty(_citizenId))
             {
-                bool restored = RestoreCitizenSettings();
-                if (!restored) LogRestoreSkippedOnce();
+                if (!RestoreCitizenSettings())
+                {
+                    // Fresh citizen / wiped prefs / persistence disabled: the scene's stale
+                    // serialized IsEnabled (old Lobby saves kept radar=1) never leaks in.
+                    LogRestoreSkippedOnce(sceneHadEnabled);
+                }
+                // NOTE: a STORED radarEnabled=true legitimately overrides the default for a
+                // returning player (documented persist-overrides-default contract).
             }
-            else if (_persistCitizenSettings && !_warnedNoCitizenId)
+            else
             {
-                _warnedNoCitizenId = true;
-                if (EnableLog)
-                    Debug.LogWarning("[MiniMap] Persistence skipped: no CitizenId assigned (load+save " +
-                                     "disabled). Call SetCitizenId() from the login/citizen bootstrap.");
+                // No citizen id yet (bootstrap not run): same DEFAULT-OFF contract.
+                LogRestoreSkippedOnce(sceneHadEnabled);
+
+                if (_persistCitizenSettings && !_warnedNoCitizenId)
+                {
+                    _warnedNoCitizenId = true;
+                    if (EnableLog)
+                        Debug.LogWarning("[MiniMap] Persistence skipped: no CitizenId assigned (load+save " +
+                                         "disabled). Call SetCitizenId() from the login/citizen bootstrap.");
+                }
             }
 
-            // Visual sync AFTER the restore attempt: an empty store keeps the scene's serialized
-            // IsEnabled (a radar created ON stays ON - the skip path never forces OFF), a stored
-            // radarEnabled=false correctly restores OFF, a stored true restores ON.
+            // Visual sync AFTER the restore/default decision so the card can never contradict.
             SyncPanelToState();
+
+            // One boot line with the effective state + the three render links.
+            LogBootStateOnce();
 
             // Initial resolve attempt
             TryResolveTarget();
@@ -235,23 +262,53 @@ namespace Meta
         }
 
         /// <summary>
-        /// One line per citizen + place when nothing is stored (first run / new place): the scene's
-        /// serialized state stays as-is - the restore never forces the radar OFF on its own.
+        /// One line per citizen + place when nothing is stored (first run / new place): the radar
+        /// boots from the DEFAULT-OFF contract - the scene's serialized state is overridden.
         /// </summary>
-        private void LogRestoreSkippedOnce()
+        private void LogRestoreSkippedOnce(bool sceneHadEnabled)
         {
             if (_restoreSkippedLogged) return;
             _restoreSkippedLogged = true;
-            Debug.Log($"[MiniMap] restore skipped (no data, keep IsEnabled={(IsEnabled ? "on" : "off")}) " +
+            Debug.Log($"[MiniMap] restore skipped (no citizen data) - default OFF enforced" +
+                      $"{(sceneHadEnabled ? " (scene had serialized ON)" : "")} " +
                       $"citizen='{DisplayCitizenId()}' place='{DisplayEnvironmentId()}'");
+        }
+
+        /// <summary>
+        /// DEFAULT-OFF contract when no citizen settings are stored (fresh citizen / cleared prefs):
+        /// the radar must never boot visible just because the scene happened to save IsEnabled=1.
+        /// Runs through ToggleMiniMap(false) so the camera, both radar panels AND the card label
+        /// reach the same state on the same frame - never an IsEnabled=false with a live card.
+        /// Persistence is suppressed (_applyingSettings), so an untouched session cannot stamp
+        /// "off" into the store; only a real user action ever writes preferences.
+        /// </summary>
+        private void EnforceDefaultOff(out bool sceneHadEnabled)
+        {
+            sceneHadEnabled = IsEnabled;
+
+            _applyingSettings = true;   // this is a default bootstrap, not a user action
+            try
+            {
+                ToggleMiniMap(false);
+            }
+            finally
+            {
+                _applyingSettings = false;
+            }
         }
 
         private void OnEnable()
         {
             // The restore itself lives in Start (the rig must be wired first). This only covers the
-            // case where a citizen id arrived while the component was disabled.
-            if (_settingsReady && !_citizenSettingsRestored && !string.IsNullOrEmpty(_citizenId))
-                RestoreCitizenSettings();
+            // case where a citizen id arrived while the component was disabled. A missing blob (or
+            // no citizen at all) enforces the DEFAULT-OFF contract too - same frame camera + panels.
+            if (!_settingsReady || _citizenSettingsRestored) return;
+
+            if (string.IsNullOrEmpty(_citizenId) || !RestoreCitizenSettings())
+            {
+                EnforceDefaultOff(out bool sceneHadEnabled);
+                LogRestoreSkippedOnce(sceneHadEnabled);
+            }
         }
 
         /// <summary>Optional downward light created by the test rig; enabled only while the map is on.</summary>
@@ -308,17 +365,34 @@ namespace Meta
 
             if (MiniMapRenderTexture == null)
             {
-                MiniMapRenderTexture = new RenderTexture(
-                    Mathf.Max(32, MiniMapTextureSize), Mathf.Max(32, MiniMapTextureSize), 16, RenderTextureFormat.ARGB32)
+                // Reuse the RawImage's existing RenderTexture before allocating a new one:
+                // scene rigs (and older setup runs) already point the RawImage at a valid RT,
+                // and creating a second one would orphan that asset and duplicate GPU memory.
+                if (MiniMapRenderImage.texture is RenderTexture existingRt && existingRt != null)
                 {
-                    name = "Meta_MiniMap_RT",
-                    useMipMap = false,
-                    antiAliasing = 1,
-                    filterMode = FilterMode.Bilinear,
-                    wrapMode = TextureWrapMode.Clamp
-                };
-                MiniMapRenderTexture.Create();
+                    MiniMapRenderTexture = existingRt;
+                    _ownsMiniMapRenderTexture = false;
+                    if (EnableLog)
+                        Debug.Log($"[MiniMap] RenderOutput: reusing RawImage RenderTexture '{existingRt.name}'.");
+                }
+                else
+                {
+                    MiniMapRenderTexture = new RenderTexture(
+                        Mathf.Max(32, MiniMapTextureSize), Mathf.Max(32, MiniMapTextureSize), 16, RenderTextureFormat.ARGB32)
+                    {
+                        name = "Meta_MiniMap_RT",
+                        useMipMap = false,
+                        antiAliasing = 1,
+                        filterMode = FilterMode.Bilinear,
+                        wrapMode = TextureWrapMode.Clamp
+                    };
+                    MiniMapRenderTexture.Create();
+                    _ownsMiniMapRenderTexture = true;
+                }
             }
+
+            if (MiniMapRenderTexture != null && !MiniMapRenderTexture.IsCreated())
+                MiniMapRenderTexture.Create();
 
             MiniMapCamera.targetTexture = MiniMapRenderTexture;
             MiniMapRenderImage.texture = MiniMapRenderTexture;
@@ -340,8 +414,6 @@ namespace Meta
         {
             if (MiniMapCamera == null) return;
 
-            float altitude = Mathf.Max(1f, Offset.y);
-
             // No local player yet (room left / not spawned): there is no ground to slice
             // against, so use plain safe planes and never report a bogus groundY.
             if (Target == null)
@@ -361,12 +433,17 @@ namespace Meta
 
             RefreshClipProbe();                       // throttled ground/head probe
 
-            float camY = MiniMapCamera.transform.position.y;
-            float groundDistance = Mathf.Max(0.5f, camY - _groundY);      // floor must stay visible
-            float headDistance = altitude + _headHeight;                  // body must stay visible
+            // Camera sits ABOVE the player and looks straight down. A near clip of
+            // (altitude - head - margin) removes everything between the camera and a plane
+            // just above the player's head: ceilings, roofs, overhangs. The previous math
+            // used (altitude + head), which pushed the near plane BELOW the floor and cut the
+            // player and ground away instead - the "empty radar" bug.
+            float altitude = Mathf.Max(1f, MiniMapCamera.transform.position.y - Target.position.y);
+            float groundDistance = Mathf.Max(0.5f, MiniMapCamera.transform.position.y - _groundY);
+            float cutAboveHead = Mathf.Max(0.3f, altitude - Mathf.Max(0.25f, _headHeight) - 0.25f);
 
-            float cut = headDistance + 0.25f;                              // just above the head
-            float near = Mathf.Min(cut, groundDistance - 0.5f);            // but never into the floor
+            // Never clip the floor, and never start beyond it (a low ceiling/terrain edge case).
+            float near = Mathf.Min(cutAboveHead, Mathf.Max(0.3f, groundDistance - 0.5f));
 
             MiniMapCamera.nearClipPlane = Mathf.Clamp(near, 0.3f, Mathf.Max(0.3f, groundDistance - 0.1f));
             MiniMapCamera.farClipPlane = groundDistance + 500f;
@@ -499,7 +576,7 @@ namespace Meta
         /// <summary>
         /// Target resolution (STRICT priority).
         /// A0) G7ThreeDModeController.GetLocalPlayerTransform()   <- real local player
-        /// A1) GameObject.Find("Local_Player_Cylinder")
+        /// A1) Active object named Local_Player_Cylinder, else any active Local_Player* / LocalPlayer*
         /// A2) child of Dedicated_Players* whose name starts with "Local_Player"
         /// A3) RealtimePlayerMovementSender (Network_A realtime rooms)
         /// A4) Mirror NetworkClient.localPlayer (last resort)
@@ -517,11 +594,13 @@ namespace Meta
                 return;
             }
 
-            // A1) Direct name lookup
-            var direct = GameObject.Find("Local_Player_Cylinder");
-            if (direct != null && direct.activeInHierarchy)
+            // A1) Local_Player* by name (exact cylinder first, then any Local_Player* root/object)
+            var direct = FindLocalPlayerByName();
+            if (direct != null)
             {
-                AssignTarget(direct.transform, "A1:Local_Player_Cylinder");
+                AssignTarget(direct, direct.name.Equals("Local_Player_Cylinder", StringComparison.OrdinalIgnoreCase)
+                    ? "A1:Local_Player_Cylinder"
+                    : "A1:Local_Player*");
                 return;
             }
 
@@ -609,28 +688,68 @@ namespace Meta
             }
         }
 
+        // ---------------------------------------------------------------- A1
+        /// <summary>
+        /// Finds an ACTIVE local player by name. G7 spawns names such as
+        /// <c>Local_Player_Cylinder</c>, but room flows may use <c>Local_Player_*</c> /
+        /// <c>LocalPlayer*</c>. Remote_* clones are always rejected.
+        /// </summary>
+        private static Transform FindLocalPlayerByName()
+        {
+            Transform fallback = null;
+
+            foreach (var t in FindObjectsByType<Transform>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (t == null || !t.gameObject.activeInHierarchy) continue;
+
+                string n = t.name;
+                if (n.StartsWith("Remote_Player", StringComparison.OrdinalIgnoreCase)) continue;
+
+                bool isLocal = n.StartsWith("Local_Player", StringComparison.OrdinalIgnoreCase)
+                            || n.StartsWith("LocalPlayer", StringComparison.OrdinalIgnoreCase);
+                if (!isLocal) continue;
+
+                // Exact legacy name wins over any other Local_Player* match.
+                if (n.Equals("Local_Player_Cylinder", StringComparison.OrdinalIgnoreCase)) return t;
+                if (fallback == null) fallback = t;
+            }
+
+            return fallback;
+        }
+
         // ---------------------------------------------------------------- A2
         private static Transform FindLocalPlayerUnderDedicatedRoot()
         {
             var roots = FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             foreach (var root in roots)
             {
-                if (!root.name.Contains("Dedicated_Players")) continue;
+                if (root == null) continue;
+                if (root.name.IndexOf("Dedicated_Players", StringComparison.OrdinalIgnoreCase) < 0) continue;
 
-                for (int i = 0; i < root.childCount; i++)
-                {
-                    var child = root.GetChild(i);
-                    if (child == null) continue;
+                var found = FindLocalPlayerDescendant(root);
+                if (found != null) return found;
+            }
+            return null;
+        }
 
-                    var n = child.name;
-                    if (n.StartsWith("Local_Player", StringComparison.OrdinalIgnoreCase)
-                        || n.Equals("Local_Player_Cylinder", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (n.StartsWith("Remote_Player", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!child.gameObject.activeInHierarchy) continue;
-                        return child;
-                    }
-                }
+        private static Transform FindLocalPlayerDescendant(Transform parent)
+        {
+            if (parent == null) return null;
+
+            for (int i = 0; i < parent.childCount; i++)
+            {
+                var child = parent.GetChild(i);
+                if (child == null || !child.gameObject.activeInHierarchy) continue;
+
+                string n = child.name;
+                if (n.StartsWith("Remote_Player", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (n.StartsWith("Local_Player", StringComparison.OrdinalIgnoreCase)
+                    || n.StartsWith("LocalPlayer", StringComparison.OrdinalIgnoreCase))
+                    return child;
+
+                var nested = FindLocalPlayerDescendant(child);
+                if (nested != null) return nested;
             }
             return null;
         }
@@ -655,7 +774,7 @@ namespace Meta
                 ? FindObjectsByType(_g7ControllerType, FindObjectsInactive.Include, FindObjectsSortMode.None).Length
                 : 0;
 
-            bool hasDirect = GameObject.Find("Local_Player_Cylinder") != null;
+            bool hasDirect = FindLocalPlayerByName() != null;
             var underRoot = FindLocalPlayerUnderDedicatedRoot();
 
             var senderType = _realtimePlayerMovementSenderType;
@@ -1083,6 +1202,9 @@ namespace Meta
         // 6) ToggleMiniMap: non-VR platforms -> MiniMap, VR -> VRMiniMap
         public void ToggleMiniMap(bool enable)
         {
+            // Explicit ON/OFF from a button / bootstrap - a slow HTTP restore must not overwrite it.
+            if (!_applyingSettings) _citizenRadarActionVersion++;
+
             IsEnabled = enable;
 
             // Resolve IMMEDIATELY on enable (room leave -> rejoin case).
@@ -1146,7 +1268,7 @@ namespace Meta
         }
 
         /// <summary>
-        /// 0.12s alpha fade when the panel has a CanvasGroup, hard SetActive otherwise.
+        /// Shows the panel with a 0.12 s alpha fade, hides it IMMEDIATELY (hard SetActive).
         /// A CanvasGroup cannot become visible while its GameObject is inactive, so a hidden card
         /// is always re-activated BEFORE the fade - otherwise "OFF -> ON" would never restore the
         /// radar (the fade would run against a disabled object and the map would stay invisible).
@@ -1162,25 +1284,35 @@ namespace Meta
                 return;
             }
 
-            // OFF and already inactive: nothing to fade, keep the object as-is.
-            if (!visible && !panel.activeSelf) return;
-
-            // Show: activate first (a CanvasGroup on an inactive object cannot be faded in).
-            if (visible && !panel.activeSelf) panel.SetActive(true);
-
-            group.interactable = visible;
-            group.blocksRaycasts = visible;
-
-            // StartCoroutine throws when the rig itself is inactive (room leave / disabled rig):
-            // fall back to an instant alpha write, OnEnable re-syncs the panel later.
-            if (!isActiveAndEnabled || !panel.activeInHierarchy)
+            // OFF is IMMEDIATE: a fade-out leaves the last rendered map (and its player blip) on
+            // screen for another 0.12 s, and a quick OFF -> ON could race that coroutine. Stop any
+            // fade, zero the group and deactivate the panel in the SAME call. Showing fades in.
+            if (!visible)
             {
                 if (_fadeRoutine != null)
                 {
                     StopCoroutine(_fadeRoutine);
                     _fadeRoutine = null;
                 }
-                group.alpha = visible ? 1f : 0f;
+
+                group.interactable = false;
+                group.blocksRaycasts = false;
+                group.alpha = 0f;
+                if (panel.activeSelf) panel.SetActive(false);
+                return;
+            }
+
+            // Show: activate first (a CanvasGroup on an inactive object cannot be faded in).
+            if (!panel.activeSelf) panel.SetActive(true);
+
+            group.interactable = true;
+            group.blocksRaycasts = true;
+
+            // StartCoroutine throws when the rig itself is inactive (room leave / disabled rig):
+            // fall back to an instant alpha write, OnEnable re-syncs the panel later.
+            if (!isActiveAndEnabled || !panel.activeInHierarchy)
+            {
+                group.alpha = 1f;
                 return;
             }
 
@@ -1242,8 +1374,14 @@ namespace Meta
                 if (MiniMapCamera != null && MiniMapCamera.targetTexture == MiniMapRenderTexture)
                     MiniMapCamera.targetTexture = null;
 
-                MiniMapRenderTexture.Release();
-                Destroy(MiniMapRenderTexture);
+                // Borrowed RT (scene-owned / RawImage-owned): detach only, never destroy.
+                if (_ownsMiniMapRenderTexture)
+                {
+                    MiniMapRenderTexture.Release();
+                    Destroy(MiniMapRenderTexture);
+                    _ownsMiniMapRenderTexture = false;
+                }
+
                 MiniMapRenderTexture = null;
             }
         }
@@ -1268,6 +1406,39 @@ namespace Meta
             set => _citizenId = value ?? string.Empty;
         }
 
+        /// <summary>True when this component may load and save citizen preferences at all.</summary>
+        public bool PersistCitizenSettings
+        {
+            get => _persistCitizenSettings;
+            set => _persistCitizenSettings = value;
+        }
+
+        /// <summary>True when the HTTP store should be used (requires a non-empty <see cref="HttpBaseUrl"/>).</summary>
+        public bool UseHttpCitizenStore
+        {
+            get => _useHttpCitizenStore;
+            set
+            {
+                _useHttpCitizenStore = value;
+                if (!value) _httpCitizenStore = null;   // drop the cached client when switching off
+            }
+        }
+
+        /// <summary>
+        /// Base URL of the settings service, e.g. <c>http://127.0.0.1:8788</c>. Safe to change at
+        /// runtime from the login/bootstrap code: the cached HTTP store is re-pointed on next use.
+        /// </summary>
+        public string HttpBaseUrl
+        {
+            get => _httpBaseUrl;
+            set
+            {
+                _httpBaseUrl = (value ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(_httpBaseUrl)) _warnedHttpCitizenStoreWithoutBaseUrl = false;
+                if (_httpCitizenStore != null) _httpCitizenStore.BaseUrl = _httpBaseUrl;
+            }
+        }
+
         /// <summary>
         /// Store used for persistence. Defaults to local PlayerPrefs (works offline today); the HTTP
         /// store takes over once it is enabled AND has a base URL. Inject your own here.
@@ -1278,16 +1449,42 @@ namespace Meta
             {
                 if (_citizenStore != null) return _citizenStore;
 
-                if (_useHttpCitizenStore && !string.IsNullOrEmpty(_httpBaseUrl))
+                if (_useHttpCitizenStore)
                 {
-                    if (_httpCitizenStore == null) _httpCitizenStore = new HttpMiniMapStore();
-                    if (_httpCitizenStore.BaseUrl != _httpBaseUrl) _httpCitizenStore.BaseUrl = _httpBaseUrl;
-                    return _httpCitizenStore;
+                    if (!string.IsNullOrEmpty(_httpBaseUrl))
+                    {
+                        if (_httpCitizenStore == null) _httpCitizenStore = new HttpMiniMapStore();
+                        if (_httpCitizenStore.BaseUrl != _httpBaseUrl) _httpCitizenStore.BaseUrl = _httpBaseUrl;
+                        return _httpCitizenStore;
+                    }
+
+                    WarnHttpCitizenStoreWithoutBaseUrlOnce();
                 }
 
                 return DefaultCitizenStore;
             }
             set => _citizenStore = value;
+        }
+
+        /// <summary>One clear line when HTTP persistence is requested without a BaseUrl.</summary>
+        private void WarnHttpCitizenStoreWithoutBaseUrlOnce()
+        {
+            if (_warnedHttpCitizenStoreWithoutBaseUrl) return;
+            _warnedHttpCitizenStoreWithoutBaseUrl = true;
+            Debug.LogWarning("[MiniMap] Use Http Citizen Store is ON but Http Base Url is empty. " +
+                             "Falling back to PlayerPrefs. Example Base Url: http://127.0.0.1:8788 " +
+                             "(contract: {base}/environments/{environmentId}/minimap/{citizenId}.json).");
+        }
+
+        /// <summary>One boot line with the effective ON/OFF state and the render links.</summary>
+        private void LogBootStateOnce()
+        {
+            if (_loggedBootState) return;
+            _loggedBootState = true;
+            Debug.Log("[MiniMap] boot IsEnabled=" + (IsEnabled ? 1 : 0) +
+                      " cam=" + (MiniMapCamera != null ? 1 : 0) +
+                      " RT=" + (MiniMapRenderTexture != null ? 1 : 0) +
+                      " RawImage=" + (MiniMapRenderImage != null ? 1 : 0));
         }
 
         /// <summary>
@@ -1311,9 +1508,13 @@ namespace Meta
             _citizenSettingsDirty = false;
             _citizenRestoreRequestId++;         // in-flight responses for the OLD citizen are dropped
 
-            if (_settingsReady && !string.IsNullOrEmpty(_citizenId))
+            if (_settingsReady)
             {
-                if (!RestoreCitizenSettings()) LogRestoreSkippedOnce();
+                // Switching citizen must never inherit the previous player's ON state while a new
+                // (possibly async HTTP) restore is pending.
+                EnforceDefaultOff(out bool sceneHadEnabled);
+                bool restored = !string.IsNullOrEmpty(_citizenId) && RestoreCitizenSettings();
+                if (!restored) LogRestoreSkippedOnce(sceneHadEnabled);
                 SyncPanelToState();             // panel matches the freshly loaded/skipped state
             }
         }
@@ -1334,9 +1535,13 @@ namespace Meta
             _citizenRestoreRequestId++;         // in-flight responses for the OLD place are dropped
             _restoreSkippedLogged = false;      // new place -> the skip line may apply again
 
-            if (_settingsReady && !string.IsNullOrEmpty(_citizenId))
+            if (_settingsReady)
             {
-                if (!RestoreCitizenSettings()) LogRestoreSkippedOnce();
+                // Switching place must never inherit the previous place's ON state while the new
+                // (possibly async HTTP) restore is pending.
+                EnforceDefaultOff(out bool sceneHadEnabled);
+                bool restored = !string.IsNullOrEmpty(_citizenId) && RestoreCitizenSettings();
+                if (!restored) LogRestoreSkippedOnce(sceneHadEnabled);
                 SyncPanelToState();             // panel matches the freshly loaded/skipped state
             }
         }
@@ -1411,14 +1616,36 @@ namespace Meta
             if (!_persistCitizenSettings || string.IsNullOrEmpty(citizenId)) return false;
 
             IMiniMapCitizenStore store = CitizenStore;
-            if (!store.Save(_environmentId, citizenId, CaptureSettings())) return false;
+            MiniMapCitizenSettings settings = CaptureSettings();
+
+            var asyncSave = store as IMiniMapCitizenSaveAsync;
+            if (asyncSave != null)
+            {
+                string place = DisplayEnvironmentId();
+                Debug.Log($"[MiniMap] Save QUEUE citizen='{citizenId}' place='{place}' store=Http");
+                asyncSave.SaveAsync(_environmentId, citizenId, settings, (ok, statusCode, error) =>
+                {
+                    if (this == null) return;
+                    if (ok)
+                    {
+                        Debug.Log($"[MiniMap] Save OK citizen='{citizenId}' place='{place}' status={statusCode}");
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[MiniMap] Save FAIL citizen='{citizenId}' place='{place}' " +
+                                         $"status={statusCode} error='{error}'");
+                    }
+                });
+            }
+            else
+            {
+                if (!store.Save(_environmentId, citizenId, settings)) return false;
+                Debug.Log($"[MiniMap] Save OK citizen='{citizenId}' " +
+                          $"(place '{DisplayEnvironmentId()}', store {store.Describe})");
+            }
 
             _citizenSettingsDirty = false;
             _citizenSavedAt = Time.unscaledTime;
-
-            if (EnableLog)
-                Debug.Log($"[MiniMap] Saved citizen settings for {citizenId} " +
-                          $"(place '{DisplayEnvironmentId()}', store {store.Describe})");
             return true;
         }
 
@@ -1453,6 +1680,7 @@ namespace Meta
         /// </summary>
         public bool TryLoadCitizenSettings()
         {
+            if (!_persistCitizenSettings) return false;
             if (string.IsNullOrEmpty(_citizenId)) return false;
 
             IMiniMapCitizenStore store = CitizenStore;
@@ -1480,17 +1708,31 @@ namespace Meta
             _citizenSettingsDirty = false;      // a failed read must not push defaults to the store
 
             int requestId = ++_citizenRestoreRequestId;
+            int radarActionVersion = _citizenRadarActionVersion;
             string environmentId = _environmentId;
             string citizenId = _citizenId;
 
             asyncStore.TryLoadAsync(environmentId, citizenId, (loaded, ok) =>
             {
+                if (this == null) return;                            // rig destroyed before the reply
                 if (requestId != _citizenRestoreRequestId) return;   // ids changed meanwhile
+
+                if (radarActionVersion != _citizenRadarActionVersion)
+                {
+                    // The player pressed ON/OFF while this read was in flight: their explicit
+                    // radar choice wins over the stored snapshot. Persist it via the debounce.
+                    _citizenSettingsDirty = true;
+                    if (EnableLog)
+                        Debug.Log("[MiniMap] HTTP restore superseded by a manual ON/OFF - keeping the current radar state.");
+                    return;
+                }
 
                 if (!ok)
                 {
-                    // Miss / 404 / server down: keep the scene's serialized state - never force OFF.
-                    LogRestoreSkippedOnce();
+                    // Miss / 404 / server down: enforce the DEFAULT-OFF contract - a stale scene
+                    // IsEnabled=1 must not stand in for a radar the citizen never turned on.
+                    EnforceDefaultOff(out bool sceneHadEnabled);
+                    LogRestoreSkippedOnce(sceneHadEnabled);
                     return;
                 }
 
@@ -1510,6 +1752,7 @@ namespace Meta
         /// </summary>
         public bool TryLoadCitizenSettings(string citizenId)
         {
+            if (!_persistCitizenSettings) return false;
             if (string.IsNullOrEmpty(citizenId)) return false;
 
             MiniMapCitizenSettings settings;
