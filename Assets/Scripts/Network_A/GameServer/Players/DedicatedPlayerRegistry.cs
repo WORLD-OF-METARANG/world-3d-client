@@ -379,6 +379,21 @@ namespace Network_A.GameServer.Players
             return session != null;
         }
 
+        //* این تابع سشن را با یوزر آی دی داخل روم مشخص برمی گرداند.
+        public DedicatedPlayerSession GetByUserIdInRoom(string roomId, string userId)
+        {
+            string safeRoomId = SafeTrim(roomId);
+            string safeUserId = SafeTrim(userId);
+            if (string.IsNullOrWhiteSpace(safeRoomId) || string.IsNullOrWhiteSpace(safeUserId)) return null;
+
+            lock (syncLock)
+            {
+                if (!dict_connectionIdByUserId.TryGetValue(safeUserId, out string connectionId)) return null;
+                if (!dict_playersByConnectionId.TryGetValue(connectionId, out DedicatedPlayerSession session) || session == null) return null;
+                return string.Equals(SafeTrim(session.roomId), safeRoomId, StringComparison.Ordinal) ? session : null;
+            }
+        }
+
         //* این تابع سشن را با پلیر آی دی پیدا می کند.
         public DedicatedPlayerSession GetByPlayerId(string playerId)
         {

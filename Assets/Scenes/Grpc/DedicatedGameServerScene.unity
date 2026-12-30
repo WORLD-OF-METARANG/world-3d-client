@@ -278,7 +278,7 @@ MonoBehaviour:
   runOnAwake: 1
   runOnStart: 1
   allowRepeatedAutoFix: 0
-  runtimeConfig: {fileID: 0}
+  runtimeConfig: {fileID: 11400000, guid: 23268af226d282641aa3b559400ce269, type: 2}
   autoInstallMetaverseSpawnPipeline: 1
   autoBindMirrorLikeSmokeController: 1
   bindMetaverseBridgesToRouter: 1
@@ -370,7 +370,7 @@ MonoBehaviour:
   webSocketServer: {fileID: 1415647053}
   ticketVerifier: {fileID: 1415647052}
   playerRegistry: {fileID: 1415647049}
-  runtime: {fileID: 0}
+  runtime: {fileID: 1415647056}
   closeConnectionOnAuthFailed: 1
   ignoreNonAuthMessagesBeforeAuth: 1
   rejectSecondAuthTicket: 1
@@ -388,7 +388,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::Network_A.GameServer.Auth.DedicatedTicketVerifier
   runtime: {fileID: 1415647056}
-  controlClient: {fileID: 0}
+  controlClient: {fileID: 1415647055}
   renewServiceTokenBeforeVerify: 1
   retryVerifyOnceOnTokenExpired: 1
   timeoutSeconds: 15
@@ -455,7 +455,7 @@ MonoBehaviour:
   serviceTokenRenewalTtlSeconds: 300
   serviceTokenRenewalSafetyMarginSeconds: 90
   serviceTokenRenewalRetryCooldownSeconds: 20
-  playerRegistry: {fileID: 0}
+  playerRegistry: {fileID: 1415647049}
 --- !u!114 &1415647056
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -481,7 +481,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: f835021aa5613ed4d92cbb6a49b30d33, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::Network_A.GameServer.DedicatedServerConfig
-  runMode: 1
+  runMode: 2
   autoStart: 1
   verboseLogs: 1
   allowRuntimeOverrides: 1

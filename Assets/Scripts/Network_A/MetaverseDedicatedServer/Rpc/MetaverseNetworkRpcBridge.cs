@@ -12,6 +12,8 @@ public class MetaverseNetworkRpcBridge : MonoBehaviour
     [Header("References")]
     [SerializeField] private MetaverseSpawnManager spawnManager;
     [SerializeField] private DedicatedGameServerWsClient dedicatedClient;
+    private const float DedicatedClientFallbackSearchIntervalSeconds = 1f;
+    private float nextDedicatedClientFallbackSearchTime;
 
     [Header("Client Queue")]
     [SerializeField] private float queuedCommandLifetimeSeconds = 20f;
@@ -63,6 +65,7 @@ public class MetaverseNetworkRpcBridge : MonoBehaviour
 
     private void OnEnable()
     {
+        nextDedicatedClientFallbackSearchTime = 0f;
         EnsureReferences();
         BindClientEvents();
     }
@@ -670,11 +673,15 @@ public class MetaverseNetworkRpcBridge : MonoBehaviour
         if (!Application.isBatchMode && dedicatedClient == null)
         {
             dedicatedClient = DedicatedGameServerWsClient.Instance;
+            if (dedicatedClient == null && Time.unscaledTime >= nextDedicatedClientFallbackSearchTime)
+            {
+                nextDedicatedClientFallbackSearchTime = Time.unscaledTime + DedicatedClientFallbackSearchIntervalSeconds;
 #if UNITY_2023_1_OR_NEWER
-            if (dedicatedClient == null) dedicatedClient = FindFirstObjectByType<DedicatedGameServerWsClient>();
+                dedicatedClient = FindFirstObjectByType<DedicatedGameServerWsClient>();
 #else
-            if (dedicatedClient == null) dedicatedClient = FindObjectOfType<DedicatedGameServerWsClient>();
+                dedicatedClient = FindObjectOfType<DedicatedGameServerWsClient>();
 #endif
+            }
         }
     }
 

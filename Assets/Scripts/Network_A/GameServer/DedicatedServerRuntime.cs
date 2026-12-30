@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace Network_A.GameServer
@@ -12,6 +13,11 @@ namespace Network_A.GameServer
 
         public bool IsRunning { get; private set; }
         public DedicatedServerConfigData CurrentConfig { get; private set; }
+
+        private readonly List<string> list_BoundRoomId = new List<string>();
+        private bool headlessFramePacingApplied;
+        private int previousTargetFrameRate;
+        private int previousVSyncCount;
 
         public event Action<DedicatedServerConfigData> RuntimeStarted;
         public event Action RuntimeStopped;
@@ -106,6 +112,7 @@ namespace Network_A.GameServer
 
             CurrentConfig = config.CreateSnapshot();
             IsRunning = true;
+            ApplyHeadlessFramePacing(CurrentConfig);
 
             Log("Dedicated runtime started.");
             Log(config.ToDebugText());
@@ -124,6 +131,7 @@ namespace Network_A.GameServer
             }
 
             IsRunning = false;
+            RestoreHeadlessFramePacing();
 
             Log("Dedicated runtime stopped.");
             RuntimeStopped?.Invoke();
@@ -152,21 +160,53 @@ namespace Network_A.GameServer
 
             if (IsRunning)
             {
+                if (CurrentConfig == null)
+                {
+                    CurrentConfig = config.CreateSnapshot();
+                }
+
                 string runningRoomId = CurrentConfig == null ? string.Empty : CurrentConfig.roomId;
                 string safeRunningRoomId = SafeTrim(runningRoomId);
 
                 if (!string.IsNullOrWhiteSpace(safeRunningRoomId) &&
                     !string.Equals(safeRunningRoomId, safeRoomId, StringComparison.Ordinal))
                 {
-                    error = "Dedicated runtime is already running for another room.";
-                    return false;
+                    AddBoundRoomId(safeRoomId);
+
+                    Log("Runtime room accepted as additional room | primaryRoomId=" +
+                        safeRunningRoomId + " | roomId=" + safeRoomId +
+                        " | boundRoomCount=" + list_BoundRoomId.Count);
+
+                    return true;
                 }
             }
 
             config.ApplyRealtimeRoom(safeRoomId, safeRoomName);
             CurrentConfig = config.CreateSnapshot();
-            Log("Runtime room updated | roomId=" + CurrentConfig.roomId + " | roomName=" + CurrentConfig.roomName);
+            AddBoundRoomId(safeRoomId);
+
+            Log("Runtime room updated | roomId=" + CurrentConfig.roomId +
+                " | roomName=" + CurrentConfig.roomName +
+                " | boundRoomCount=" + list_BoundRoomId.Count);
+
             return true;
+        }
+
+        //* این تابع روم های بایند شده به ران تایم را بدون تکرار نگه می دارد.
+        private void AddBoundRoomId(string roomId)
+        {
+            string safeRoomId = SafeTrim(roomId);
+            if (string.IsNullOrWhiteSpace(safeRoomId)) return;
+
+            for (int i = 0; i < list_BoundRoomId.Count; i++)
+            {
+                if (string.Equals(list_BoundRoomId[i], safeRoomId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            list_BoundRoomId.Add(safeRoomId);
         }
 
         public void RefreshRuntimeConfigSnapshot()
@@ -204,6 +244,39 @@ namespace Network_A.GameServer
         {
             DedicatedServerConfigData snapshot = GetCurrentConfig();
             return snapshot != null && snapshot.runMode == DedicatedServerRunMode.LinuxHeadlessServer;
+        }
+
+        //* این تابع در بیلد سرور لینوکس هدلس، حلقه اصلی را با tickRate همگام می کند تا هسته CPU بیکار نسوزد.
+        private void ApplyHeadlessFramePacing(DedicatedServerConfigData snapshot)
+        {
+            if (snapshot == null) return;
+            if (snapshot.runMode != DedicatedServerRunMode.LinuxHeadlessServer) return;
+            if (Application.isEditor && !Application.isBatchMode) return;
+            if (headlessFramePacingApplied) return;
+
+            int targetFrameRate = Mathf.Max(1, snapshot.tickRate);
+            previousTargetFrameRate = Application.targetFrameRate;
+            previousVSyncCount = QualitySettings.vSyncCount;
+
+            // VSync must be disabled for Application.targetFrameRate to take effect.
+            QualitySettings.vSyncCount = 0;
+            Application.targetFrameRate = targetFrameRate;
+            headlessFramePacingApplied = true;
+
+            Log("Headless frame pacing applied | targetFrameRate=" + targetFrameRate +
+                " | tickRate=" + snapshot.tickRate + " | vSyncCount=0");
+        }
+
+        //* این تابع تنظیمات فریم ریت اعمال شده در سرور هدلس را هنگام توقف ران تایم برمی گرداند.
+        private void RestoreHeadlessFramePacing()
+        {
+            if (!headlessFramePacingApplied) return;
+
+            Application.targetFrameRate = previousTargetFrameRate;
+            QualitySettings.vSyncCount = previousVSyncCount;
+            headlessFramePacingApplied = false;
+
+            Log("Headless frame pacing restored | targetFrameRate=" + Application.targetFrameRate);
         }
 
         private string SafeTrim(string value)

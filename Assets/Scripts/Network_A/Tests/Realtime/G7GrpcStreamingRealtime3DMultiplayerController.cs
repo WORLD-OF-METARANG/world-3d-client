@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using Network_A.Auth;
 using Network_A.Realtime.Protocol;
 using Network_A.Realtime.Stability;
 using Network_A.Tests.Realtime;
@@ -462,6 +463,14 @@ public class G7GrpcStreamingRealtime3DMultiplayerController : MonoBehaviour
         if (roomLobbyController == null || threeDModeController == null) return;
 
         string displayName = roomLobbyController.CurrentUserName;
+        if (string.IsNullOrWhiteSpace(displayName))
+        {
+            AuthUserDto authUser = GlobalAuthManager.Instance != null ? GlobalAuthManager.Instance.CurrentUser : null;
+            if (authUser != null && !string.IsNullOrWhiteSpace(authUser.emailOrUsername))
+            {
+                displayName = authUser.emailOrUsername.Trim();
+            }
+        }
         if (string.IsNullOrWhiteSpace(displayName)) displayName = roomLobbyController.CurrentUserId;
         threeDModeController.SetLocalPlayerDisplayName(displayName);
     }

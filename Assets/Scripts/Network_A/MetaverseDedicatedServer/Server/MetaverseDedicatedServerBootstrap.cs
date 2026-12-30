@@ -89,6 +89,7 @@ public class MetaverseDedicatedServerBootstrap : MonoBehaviour
         activeRuntimeConfig = null;
     }
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void AutoInstallAfterSceneLoad()
     {
@@ -96,4 +97,5 @@ public class MetaverseDedicatedServerBootstrap : MonoBehaviour
         if (config == null || !config.AutoInstallSpawnSystem) return;
         InstallMirrorLikeGameplayApi(config);
     }
+#endif
 }

@@ -26,11 +26,17 @@ public static class MetaverseSpawnSystemInstaller
         manager.SetPrefabRegistry(registry);
         manager.SetSpawnedRoot(FindOrCreateSpawnedRoot(config));
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         InstallRuntimePrefabs(manager, config);
+#endif
         bool shouldRebindGameplayRouters = InstallMirrorLikeGameplayApiBridges(manager, config);
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         InstallSmokeControllers(manager, config);
+#endif
         InstallPlayerObjectServer(manager, config);
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         InstallClientReporter(manager, config);
+#endif
 
         if (shouldRebindGameplayRouters) RebindGameplayRouters();
         if (config != null && config.DontDestroyOnLoad) Object.DontDestroyOnLoad(manager.gameObject);

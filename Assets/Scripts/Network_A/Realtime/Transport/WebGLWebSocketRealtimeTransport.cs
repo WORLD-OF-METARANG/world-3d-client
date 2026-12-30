@@ -279,7 +279,30 @@ namespace Network_A.Realtime.Transport
         private static extern int RealtimeWebGLWebSocketGetReadyState(int handle);
 
         [DllImport("__Internal")]
-        private static extern void RealtimeWebGLWebSocketDispose(int handle);
+        private static extern int RealtimeWebGLWebSocketDispose(int handle);
+
+        [DllImport("__Internal")]
+        private static extern int RealtimeWebGLWebSocketIsBrowserOnline();
+
+        //* Returns whether the browser reports being online (navigator.onLine).
+        //* In Editor/non-WebGL builds falls back to Unity's internetReachability.
+        public static bool IsBrowserOnline
+        {
+            get
+            {
+#if UNITY_WEBGL && !UNITY_EDITOR
+                try
+                {
+                    return RealtimeWebGLWebSocketIsBrowserOnline() == 1;
+                }
+                catch
+                {
+                    // If JS bridge is unavailable, fall back to Unity reachability
+                }
+#endif
+                return Application.internetReachability != NetworkReachability.NotReachable;
+            }
+        }
     }
 }
 #endif

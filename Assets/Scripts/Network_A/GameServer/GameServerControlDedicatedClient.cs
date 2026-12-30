@@ -692,6 +692,21 @@ namespace Network_A.GameServer
             return SafeTrim(fallback);
         }
 
+        private string RedactUrlForLog(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+
+            try
+            {
+                Uri uri = new Uri(url);
+                return uri.Scheme + "://" + uri.Host + uri.AbsolutePath;
+            }
+            catch
+            {
+                return "<invalid-url>";
+            }
+        }
+
         private string ResolveServiceToken(DedicatedServerConfigData config)
         {
             if (!string.IsNullOrWhiteSpace(renewedServiceToken))
@@ -734,6 +749,14 @@ namespace Network_A.GameServer
         //* این تابع درخواست جیسون پست را با یونیتی وب ریکوئست ارسال می کند.
         private async Task<DedicatedHttpResult> SendJsonPostAsync(string url, string json, CancellationToken cancellationToken)
         {
+            DedicatedServerConfigData config = GetSafeConfig();
+            if (config != null && config.blockExternalControlPlaneRequestsForLocalTest)
+            {
+                string blockedUrl = RedactUrlForLog(url);
+                Debug.LogWarning("[GameServerControlDedicatedClient] External control-plane HTTP blocked by local test config | url=" + blockedUrl);
+                return DedicatedHttpResult.Fail(0, "local_test_external_http_blocked", string.Empty);
+            }
+
             byte[] bodyRaw = Encoding.UTF8.GetBytes(json);
 
             using (UnityWebRequest request = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST))

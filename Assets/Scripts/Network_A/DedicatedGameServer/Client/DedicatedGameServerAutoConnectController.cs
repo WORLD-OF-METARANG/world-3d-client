@@ -137,6 +137,16 @@ namespace Network_A.DedicatedGameServer.Client
                     }
                 }
 
+                //* Validation-only dev override: optionally request a specific dedicated server id
+                //* (for example the local Editor-hosted server) when METAVERSE_DEDICATED_PREFERRED_SERVER_ID
+                //* is explicitly set. Unset in production, so normal allocation behavior is unchanged.
+                string validationPreferredServerId = Environment.GetEnvironmentVariable("METAVERSE_DEDICATED_PREFERRED_SERVER_ID");
+                if (!string.IsNullOrWhiteSpace(validationPreferredServerId))
+                {
+                    ticketClient.SetPreferredServerId(validationPreferredServerId.Trim());
+                    Log("Validation preferred server override active | preferredServerId=" + validationPreferredServerId.Trim());
+                }
+
                 DedicatedGameTicketResponseDto ticketResponse = await ticketClient.RequestGameTicketAsync(flowCts.Token);
                 LastTicketResponse = ticketResponse;
 
@@ -159,6 +169,19 @@ namespace Network_A.DedicatedGameServer.Client
                 int port = ResolvePort(connection);
                 bool secure = ResolveSecure(connection);
                 string path = ResolvePath(connection);
+
+                //* Validation-only dev override: when METAVERSE_DEDICATED_ENDPOINT_OVERRIDE is explicitly set
+                //* (for example ws://127.0.0.1:7777), redirect the genuine ticket-authenticated socket to that
+                //* endpoint. Unset in production, so normal ticket connection behavior is unchanged.
+                if (TryResolveValidationEndpointOverride(connection, out string overrideHost, out int overridePort, out bool overrideSecure, out string overridePath))
+                {
+                    Log("Validation endpoint override active | ticketHost=" + host + " | ticketPort=" + port +
+                        " | overrideHost=" + overrideHost + " | overridePort=" + overridePort + " | overrideSecure=" + overrideSecure + " | overridePath=" + overridePath);
+                    host = overrideHost;
+                    port = overridePort;
+                    secure = overrideSecure;
+                    path = overridePath;
+                }
 
                 Log("Connecting to dedicated server | host=" + host + " | port=" + port + " | secure=" + secure + " | path=" + path);
 
@@ -366,6 +389,39 @@ namespace Network_A.DedicatedGameServer.Client
 
             string rawValue = json.Substring(valueStart, valueEnd - valueStart).Trim();
             return long.TryParse(rawValue, out value);
+        }
+
+        //* Validation-only dev override: reads METAVERSE_DEDICATED_ENDPOINT_OVERRIDE (ws:// or wss:// URL).
+        //* Returns false when unset/blank or unparseable, leaving ticket routing untouched.
+        private static bool TryResolveValidationEndpointOverride(
+            DedicatedGameTicketConnectionDto connection,
+            out string overrideHost,
+            out int overridePort,
+            out bool overrideSecure,
+            out string overridePath)
+        {
+            overrideHost = null;
+            overridePort = 0;
+            overrideSecure = false;
+            overridePath = string.Empty;
+
+            string raw = Environment.GetEnvironmentVariable("METAVERSE_DEDICATED_ENDPOINT_OVERRIDE");
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+
+            if (!Uri.TryCreate(raw.Trim(), UriKind.Absolute, out Uri uri)) return false;
+            if (!string.Equals(uri.Scheme, "ws", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(uri.Scheme, "wss", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(uri.Host)) return false;
+
+            overrideHost = uri.Host;
+            overridePort = uri.IsDefaultPort ? (uri.Scheme == "wss" ? 443 : 80) : uri.Port;
+            overrideSecure = string.Equals(uri.Scheme, "wss", StringComparison.OrdinalIgnoreCase);
+            overridePath = uri.PathAndQuery == "/" ? string.Empty : uri.PathAndQuery;
+            return true;
         }
 
         //* این تابع هاست اتصال را از تیکت می گیرد و فقط اگر تیکت آدرس نداشت سراغ مقدار تست ادیتور می رود.

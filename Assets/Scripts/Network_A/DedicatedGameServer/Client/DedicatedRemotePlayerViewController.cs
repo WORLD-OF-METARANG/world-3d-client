@@ -3,17 +3,23 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using Network_A.Auth;
+using Network_A.Bootstrap;
+using Network_A.Realtime.Controllers;
 using Network_A.Tests.Realtime;
+using Network_A.UI;
+using Network_A.Avatar;
 using UnityEngine;
 
 namespace Network_A.DedicatedGameServer.Client
 {
-    public class DedicatedRemotePlayerViewController : MonoBehaviour
+    public class DedicatedRemotePlayerViewController : MonoBehaviour, ILocalAvatarPublisher
     {
         [Header("References")]
         [SerializeField] private DedicatedGameServerWsClient wsClient;
         [SerializeField] private DedicatedRemotePlayerStateReceiver remoteStateReceiver;
         [SerializeField] private G7ThreeDModeController threeDModeController;
+        [SerializeField] private RealtimeRoomGameServerManager realtimeRoomGameServerManager;
         [SerializeField] private RealtimeWebSocketG7RoomLobbyTestController realtimeRoomController;
         [SerializeField] private RealtimeGrpcStreamingG7RoomLobbyTestController grpcStreamingRealtimeRoomController;
         [SerializeField] private DedicatedPlayerStateAutoSender legacyPlayerStateAutoSender;
@@ -37,7 +43,13 @@ namespace Network_A.DedicatedGameServer.Client
         [SerializeField] private bool clearRemotePlayersOnDedicatedDisconnect = true;
         [SerializeField] private bool removeRemotePlayersWhenStateTimeout = true;
         [SerializeField] private float remotePlayerStateTimeoutSeconds = 8f;
+        [SerializeField] private float remotePlayerReconnectGraceSeconds = 210f;
         [SerializeField] private float remoteTimeoutCheckIntervalSeconds = 1f;
+
+        [Header("Remote Temporary Deactivation")]
+        [SerializeField] private bool deactivateRemotePlayerWhenStateSilent = true;
+        [SerializeField] private float remotePlayerDeactivateAfterStateSilenceSeconds = 3f;
+        [SerializeField] private float remotePlayerDeactivateCheckIntervalSeconds = 0.25f;
 
         [Header("Remote Cleanup Safety")]
         [SerializeField] private bool useServerLeaveAsPrimaryRemoteRemoval = true;
@@ -63,12 +75,20 @@ namespace Network_A.DedicatedGameServer.Client
         [SerializeField] private bool suppressRealtimeRespawnAfterDedicatedLeft = true;
         [SerializeField] private float suppressRealtimeRespawnSeconds = 300f;
         [SerializeField] private float suppressRealtimeRespawnCheckIntervalSeconds = 0.25f;
-
+        [Header("Dedicated Presence UI Source")]
+        [SerializeField] private bool emitDedicatedPresenceUiEvents = true;
+        [SerializeField] private bool emitJoinedFromDedicatedPresenceEvent = true;
+        [SerializeField] private bool emitJoinedFromFirstDedicatedState = true;
+        [SerializeField] private bool confirmDedicatedLeftByStateTimeout = true;
+        [SerializeField] private bool emitLeftWhenDedicatedStateTimeouts = true;
+        [SerializeField] private float dedicatedLeftStateSilenceConfirmSeconds = 1.5f;
         [Header("Debug")]
         [SerializeField] private bool verboseLogs = true;
         [SerializeField] private bool logLocalSend = false;
         [SerializeField] private bool logRemoteApply = true;
-
+        [SerializeField] private bool logLocalMovementSendToLogText = true;
+        [SerializeField] private float localMovementSendLogIntervalSeconds = 0.5f;
+        private float nextLocalMovementSendLogTime;
         private bool isDedicatedGameplayActive;
         private bool isLocalSendInFlight;
         private bool hasLastSentState;
@@ -76,17 +96,38 @@ namespace Network_A.DedicatedGameServer.Client
         private float nextSendTime;
         private float lastStateHeartbeatSendTime;
         private float nextRemoteTimeoutCheckTime;
+        private float nextRemoteDeactivateCheckTime;
         private Vector3 lastSentPosition;
         private Quaternion lastSentRotation = Quaternion.identity;
         private CancellationTokenSource localSendCts;
         private readonly Dictionary<string, float> dict_remoteLastSeenTimeByPlayerId = new Dictionary<string, float>();
+        private readonly Dictionary<string, float> dict_remoteLastDedicatedStateTimeByPlayerId = new Dictionary<string, float>();
         private readonly Dictionary<string, string> dict_remoteNamesByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_remoteAvatarIdByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_remoteAvatarRevByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_lastLoggedRemoteAvatarIdByPlayerId = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> dict_appliedRemoteAvatarKeyByPlayerId = new Dictionary<string, string>();
         private readonly Dictionary<string, float> dict_suppressedRemoteRespawnUntilByPlayerId = new Dictionary<string, float>();
         private float nextSuppressedRemoteRemovalCheckTime;
         private bool realtimeReconnectInProgress;
         private bool realtimeReconnectFailedPermanently;
+        private bool remoteCleanupAppliedForCurrentExit;
         private float nextRemoteTimeoutStaleLogTime;
+        private float nextRemoteRecoveryPreserveLogTime;
+        private string localAvatarId = string.Empty;
+        private string localAvatarRevision = string.Empty;
+        private string lastPublishedAvatarId = string.Empty;
+        private string lastPublishedAvatarRevision = string.Empty;
 
+        public event Action<string, string> DedicatedRemotePlayerJoinedForUi;
+        public event Action<string, string> DedicatedRemotePlayerLeftForUi;
+        public event Action<int> DedicatedRoomOnlineCountChangedForUi;
+        private readonly Dictionary<string, float> dict_pendingDedicatedLeftTimeByPlayerId = new Dictionary<string, float>();
+        private readonly Dictionary<string, string> dict_pendingDedicatedLeftReasonByPlayerId = new Dictionary<string, string>();
+        private readonly HashSet<string> set_remoteJoinedUiShownByPlayerId = new HashSet<string>();
+        private readonly HashSet<string> set_remoteBrowserHiddenPlayerIds = new HashSet<string>();
+        private bool hasWebGLVisibilityRevision;
+        private int lastWebGLVisibilityRevision;
         //* این تابع رفرنس های لازم را در شروع آبجکت پیدا می کند.
         private void Awake()
         {
@@ -117,6 +158,13 @@ namespace Network_A.DedicatedGameServer.Client
         //* این تابع هر فریم ارسال لوکال و پاکسازی ریموت های قدیمی را مدیریت می کند.
         private void Update()
         {
+            bool localWebGLDocumentHidden = HandleLocalWebGLVisibilityLifecycle();
+
+            if (!localWebGLDocumentHidden)
+            {
+                DeactivateStateSilentRemotePlayers();
+            }
+
             RemoveTimedOutRemotePlayers();
             EnforceSuppressedRemoteRemoval();
             TickLocalStateSend();
@@ -157,6 +205,7 @@ namespace Network_A.DedicatedGameServer.Client
             if (wsClient == null) wsClient = FindObjectOfType<DedicatedGameServerWsClient>(true);
             if (remoteStateReceiver == null) remoteStateReceiver = FindObjectOfType<DedicatedRemotePlayerStateReceiver>(true);
             if (threeDModeController == null) threeDModeController = FindObjectOfType<G7ThreeDModeController>(true);
+            if (realtimeRoomGameServerManager == null) realtimeRoomGameServerManager = RealtimeRoomGameServerManager.Instance;
             if (realtimeRoomController == null) realtimeRoomController = FindObjectOfType<RealtimeWebSocketG7RoomLobbyTestController>(true);
             if (grpcStreamingRealtimeRoomController == null) grpcStreamingRealtimeRoomController = FindObjectOfType<RealtimeGrpcStreamingG7RoomLobbyTestController>(true);
             if (legacyPlayerStateAutoSender == null) legacyPlayerStateAutoSender = FindObjectOfType<DedicatedPlayerStateAutoSender>(true);
@@ -191,10 +240,27 @@ namespace Network_A.DedicatedGameServer.Client
                 remoteStateReceiver.RemotePlayerStateReceived -= HandleRemotePlayerStateReceived;
                 remoteStateReceiver.RemotePlayerJoined -= HandleRemotePlayerJoined;
                 remoteStateReceiver.RemotePlayerLeft -= HandleRemotePlayerLeft;
+                remoteStateReceiver.RemotePlayerVisibilityChanged -= HandleRemotePlayerVisibilityChanged;
 
                 remoteStateReceiver.RemotePlayerStateReceived += HandleRemotePlayerStateReceived;
                 remoteStateReceiver.RemotePlayerJoined += HandleRemotePlayerJoined;
                 remoteStateReceiver.RemotePlayerLeft += HandleRemotePlayerLeft;
+                remoteStateReceiver.RemotePlayerVisibilityChanged += HandleRemotePlayerVisibilityChanged;
+            }
+
+            if (realtimeRoomGameServerManager != null)
+            {
+                RealtimeRoomGameServerManager.OnRealtimeReady -= HandleRealtimeReadyAfterRecovery;
+                RealtimeRoomGameServerManager.OnRoomJoinedFor3D -= HandleRealtimeRoomJoinedAfterRecovery;
+                RealtimeRoomGameServerManager.OnRoomLeftFor3D -= HandleRealtimeRoomLeft;
+                RealtimeRoomGameServerManager.OnRealtimeDisconnected -= HandleRealtimeConnectionLostForReconnect;
+                RealtimeRoomGameServerManager.OnRealtimeReconnectFailedPermanently -= HandleRealtimeReconnectFailedPermanently;
+
+                RealtimeRoomGameServerManager.OnRealtimeReady += HandleRealtimeReadyAfterRecovery;
+                RealtimeRoomGameServerManager.OnRoomJoinedFor3D += HandleRealtimeRoomJoinedAfterRecovery;
+                RealtimeRoomGameServerManager.OnRoomLeftFor3D += HandleRealtimeRoomLeft;
+                RealtimeRoomGameServerManager.OnRealtimeDisconnected += HandleRealtimeConnectionLostForReconnect;
+                RealtimeRoomGameServerManager.OnRealtimeReconnectFailedPermanently += HandleRealtimeReconnectFailedPermanently;
             }
 
             if (realtimeRoomController != null)
@@ -234,6 +300,16 @@ namespace Network_A.DedicatedGameServer.Client
                 remoteStateReceiver.RemotePlayerStateReceived -= HandleRemotePlayerStateReceived;
                 remoteStateReceiver.RemotePlayerJoined -= HandleRemotePlayerJoined;
                 remoteStateReceiver.RemotePlayerLeft -= HandleRemotePlayerLeft;
+                remoteStateReceiver.RemotePlayerVisibilityChanged -= HandleRemotePlayerVisibilityChanged;
+            }
+
+            if (realtimeRoomGameServerManager != null)
+            {
+                RealtimeRoomGameServerManager.OnRealtimeReady -= HandleRealtimeReadyAfterRecovery;
+                RealtimeRoomGameServerManager.OnRoomJoinedFor3D -= HandleRealtimeRoomJoinedAfterRecovery;
+                RealtimeRoomGameServerManager.OnRoomLeftFor3D -= HandleRealtimeRoomLeft;
+                RealtimeRoomGameServerManager.OnRealtimeDisconnected -= HandleRealtimeConnectionLostForReconnect;
+                RealtimeRoomGameServerManager.OnRealtimeReconnectFailedPermanently -= HandleRealtimeReconnectFailedPermanently;
             }
 
             if (realtimeRoomController != null)
@@ -257,12 +333,15 @@ namespace Network_A.DedicatedGameServer.Client
             BeginDedicatedGameplayAfterAuth();
         }
 
-        //* این تابع آماده سازی گیم پلی ددیکیتد را فقط یک بار بعد از auth_ok انجام می دهد.
+        //* این تابع بعد از احراز ددیکیتد، گیم پلی را آماده می کند و هنگام ریکانکت موقعیت پلیر موجود را حفظ می کند.
         private void BeginDedicatedGameplayAfterAuth()
         {
             ResolveReferences();
             ApplyLegacySenderPolicy();
-            MarkRealtimeReconnectRecovered("dedicated_authenticated");
+            BindLocalAvatarPublisher();
+
+            bool wasRealtimeReconnectInProgress = realtimeReconnectInProgress;
+            remoteCleanupAppliedForCurrentExit = false;
 
             if (wsClient == null || !wsClient.IsAuthenticated)
             {
@@ -272,27 +351,98 @@ namespace Network_A.DedicatedGameServer.Client
 
             if (threeDModeController == null)
             {
-                Debug.LogError("[DedicatedRemotePlayerViewController] G7ThreeDModeController is missing.");
+                Debug.LogError(
+                    "[DedicatedRemotePlayerViewController] G7ThreeDModeController is missing."
+                );
+
                 return;
             }
 
+            bool hasResumeState = wsClient.TryConsumePendingPlayerResumeState(
+                out Vector3 resumePosition,
+                out Quaternion resumeRotation,
+                out Vector3 resumeVelocity,
+                out long resumeSequence
+            );
+
             if (setLocalNameAfterDedicatedAuth)
             {
-                threeDModeController.SetLocalPlayerDisplayName(ResolveLocalDisplayName());
+                threeDModeController.SetLocalPlayerDisplayName(
+                    ResolveLocalDisplayName()
+                );
             }
 
-            if (autoEnter3DModeAfterDedicatedAuth && !threeDModeController.IsThreeDModeActive)
+            if (autoEnter3DModeAfterDedicatedAuth &&
+                !threeDModeController.IsThreeDModeActive)
             {
-                threeDModeController.EnterThreeDMode();
+                if (wasRealtimeReconnectInProgress || hasResumeState)
+                {
+                    threeDModeController.EnterThreeDModePreservingLocalPlayer();
+
+                    Log(
+                        "3D mode restored for dedicated reconnect without resetting local player."
+                    );
+                }
+                else
+                {
+                    threeDModeController.EnterThreeDMode();
+                }
             }
-            else if (ensureLocalPlayerAfterDedicatedAuth)
+            else if (
+                ensureLocalPlayerAfterDedicatedAuth &&
+                threeDModeController.GetLocalPlayerTransform() == null
+            )
             {
                 threeDModeController.EnsureLocalPlayerSpawned();
+
+                Log(
+                    "Local player created after dedicated auth because no existing local transform was present."
+                );
             }
+
+            long initialSequence = Math.Max(0L, localSequence);
+
+            if (hasResumeState)
+            {
+                bool resumeApplied =
+                    threeDModeController.ApplyLocalPlayerAuthoritativeTransform(
+                        resumePosition,
+                        resumeRotation
+                    );
+
+                if (!resumeApplied)
+                {
+                    isDedicatedGameplayActive = false;
+
+                    Debug.LogError(
+                        "[DedicatedRemotePlayerViewController] Dedicated player resume state could not be applied. Local sender was not started."
+                    );
+
+                    return;
+                }
+
+                initialSequence = Math.Max(0L, resumeSequence);
+
+                Log(
+                    "Authoritative local player resume applied | sequence=" +
+                    initialSequence +
+                    " | position=" +
+                    resumePosition +
+                    " | velocity=" +
+                    resumeVelocity
+                );
+            }
+            else if (wasRealtimeReconnectInProgress)
+            {
+                Debug.LogWarning(
+                    "[DedicatedRemotePlayerViewController] Dedicated reconnect completed without server resume state. Existing local transform and sequence are preserved as fallback."
+                );
+            }
+
+            MarkRealtimeReconnectRecovered("dedicated_authenticated");
 
             isDedicatedGameplayActive = true;
             ClearSuppressedRemoteRespawnCache("dedicated_authenticated");
-            ResetLocalSendState();
 
             if (applyReceiverSnapshotAfterAuth)
             {
@@ -301,16 +451,32 @@ namespace Network_A.DedicatedGameServer.Client
 
             if (autoStartLocalStateSenderAfterDedicatedAuth)
             {
-                StartLocalStateSending();
+                StartLocalStateSending(initialSequence);
+            }
+            else
+            {
+                ResetLocalSendState(initialSequence);
             }
 
-            Log("Dedicated remote view ready | roomId=" + SafeForLog(wsClient.RoomId) + " | playerId=" + SafeForLog(wsClient.PlayerId));
+            Log(
+                "Dedicated remote view ready | roomId=" +
+                SafeForLog(wsClient.RoomId) +
+                " | playerId=" +
+                SafeForLog(wsClient.PlayerId) +
+                " | resumeApplied=" +
+                hasResumeState +
+                " | initialSequence=" +
+                initialSequence
+            );
         }
 
         //* این تابع بعد از قطع ددیکیتد، ارسال لوکال و کلون ها را بر اساس نوع قطع مدیریت می کند.
+        //* این تابع بعد از قطع ددیکیتد، ارسال لوکال و کلون ها را بر اساس نوع قطع مدیریت می کند.
         private void HandleDedicatedDisconnected(string reason)
         {
-            string safeReason = string.IsNullOrWhiteSpace(reason) ? "unknown_dedicated_disconnect" : reason.Trim();
+            string safeReason = string.IsNullOrWhiteSpace(reason)
+                ? "unknown_dedicated_disconnect"
+                : reason.Trim();
 
             isDedicatedGameplayActive = false;
             StopLocalStateSending(safeReason);
@@ -319,27 +485,54 @@ namespace Network_A.DedicatedGameServer.Client
             {
                 realtimeReconnectInProgress = false;
                 realtimeReconnectFailedPermanently = false;
-                ForceClearRemotePlayersAfterDedicatedDisconnect(safeReason, true, "manual_dedicated_disconnect_v2");
+
+                ForceClearRemotePlayersAfterDedicatedDisconnect(
+                    safeReason,
+                    true,
+                    "manual_dedicated_disconnect_v2"
+                );
+
+                remoteCleanupAppliedForCurrentExit = true;
                 return;
             }
+
+            remoteCleanupAppliedForCurrentExit = false;
 
             if (ShouldPreserveRemotePlayersOnDedicatedDisconnect(safeReason))
             {
-                Log("Transient dedicated disconnect preserved remote players | reason=" + SafeForLog(safeReason));
+                Log(
+                    "Transient dedicated disconnect preserved remote players | reason=" +
+                    SafeForLog(safeReason)
+                );
+
                 return;
             }
 
-            ForceClearRemotePlayersAfterDedicatedDisconnect(safeReason, clearRemotePlayersOnDedicatedDisconnect, "non_transient_dedicated_disconnect_v2");
+            ForceClearRemotePlayersAfterDedicatedDisconnect(
+                safeReason,
+                clearRemotePlayersOnDedicatedDisconnect,
+                "non_transient_dedicated_disconnect_v2"
+            );
         }
 
         //* این تابع وقتی کلاینت از روم ریل تایم خارج شد، اتصال ددیکیتد همان روم را هم تمیز قطع می کند.
+        //* این تابع وقتی کلاینت از روم ریل تایم خارج شد، اتصال ددیکیتد همان روم را هم تمیز قطع می کند.
         private void HandleRealtimeRoomLeft(string roomId)
         {
-            Log("Realtime room left received for dedicated cleanup | roomId=" + SafeForLog(roomId));
+            Log(
+                "Realtime room left received for dedicated cleanup | roomId=" +
+                SafeForLog(roomId)
+            );
 
             if (!MatchesDedicatedRoomForRealtimeLeave(roomId))
             {
-                Log("Realtime leave ignored. Dedicated room is different. realtimeRoomId=" + SafeForLog(roomId) + " | dedicatedRoomId=" + SafeForLog(wsClient != null ? wsClient.RoomId : string.Empty));
+                Log(
+                    "Realtime leave ignored. Dedicated room is different. realtimeRoomId=" +
+                    SafeForLog(roomId) +
+                    " | dedicatedRoomId=" +
+                    SafeForLog(wsClient != null ? wsClient.RoomId : string.Empty)
+                );
+
                 return;
             }
 
@@ -347,41 +540,453 @@ namespace Network_A.DedicatedGameServer.Client
             realtimeReconnectInProgress = false;
             realtimeReconnectFailedPermanently = false;
 
-            if (stopLocalStateOnRealtimeRoomLeft)
+            bool cleanupAlreadyApplied =
+                remoteCleanupAppliedForCurrentExit;
+
+            if (stopLocalStateOnRealtimeRoomLeft &&
+                !cleanupAlreadyApplied)
             {
                 StopLocalStateSending("realtime_room_left");
             }
 
-            if (clearRemotePlayersOnRealtimeRoomLeft)
+            if (clearRemotePlayersOnRealtimeRoomLeft &&
+                !cleanupAlreadyApplied)
             {
-                ForceClearRemotePlayersAfterDedicatedDisconnect("realtime_room_left", true, "realtime_room_left_v3");
+                ForceClearRemotePlayersAfterDedicatedDisconnect(
+                    "realtime_room_left",
+                    true,
+                    "realtime_room_left_v3"
+                );
+            }
+            else if (cleanupAlreadyApplied)
+            {
+                Log(
+                    "Realtime room-left cleanup reused the completed manual dedicated cleanup. Duplicate remote sweep skipped."
+                );
             }
 
             ClearSuppressedRemoteRespawnCache("realtime_room_left");
+            remoteCleanupAppliedForCurrentExit = false;
 
-            if (disconnectDedicatedOnRealtimeRoomLeft && wsClient != null && wsClient.IsConnected)
+            if (disconnectDedicatedOnRealtimeRoomLeft &&
+                wsClient != null &&
+                wsClient.IsConnected)
             {
                 wsClient.Disconnect("realtime_room_left");
-                Log("Dedicated websocket disconnected after realtime leave | roomId=" + SafeForLog(roomId));
+
+                Log(
+                    "Dedicated websocket disconnected after realtime leave | roomId=" +
+                    SafeForLog(roomId)
+                );
             }
         }
 
         //* این تابع پیام وضعیت ریموت را به کلون سه بعدی اعمال می کند.
         private void HandleRemotePlayerStateReceived(DedicatedRemotePlayerState state)
         {
+            if (state == null) return;
+
+            string receivedPlayerId = state.ResolvePlayerId();
+            string playerId = receivedPlayerId;
+            string receivedAvatarId = string.IsNullOrWhiteSpace(state.avatarId)
+                ? string.Empty
+                : state.avatarId.Trim();
+            string receivedAvatarRev = string.IsNullOrWhiteSpace(state.avatarRev)
+                ? string.Empty
+                : state.avatarRev.Trim();
+
+            if (!string.IsNullOrEmpty(playerId))
+            {
+                string cachedAvatarId = string.Empty;
+                string cachedAvatarRev = string.Empty;
+
+                if (string.IsNullOrEmpty(receivedAvatarId) &&
+                    dict_remoteAvatarIdByPlayerId.TryGetValue(playerId, out cachedAvatarId) &&
+                    !string.IsNullOrWhiteSpace(cachedAvatarId))
+                {
+                    // Empty incoming avatar must never clear a previously known remote avatar.
+                    receivedAvatarId = cachedAvatarId;
+                    if (string.IsNullOrEmpty(receivedAvatarRev) &&
+                        dict_remoteAvatarRevByPlayerId.TryGetValue(playerId, out cachedAvatarRev))
+                    {
+                        receivedAvatarRev = cachedAvatarRev ?? string.Empty;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(receivedAvatarId))
+                {
+                    if (string.IsNullOrEmpty(receivedAvatarRev) &&
+                        dict_remoteAvatarIdByPlayerId.TryGetValue(playerId, out cachedAvatarId) &&
+                        string.Equals(cachedAvatarId, receivedAvatarId, StringComparison.Ordinal) &&
+                        dict_remoteAvatarRevByPlayerId.TryGetValue(playerId, out cachedAvatarRev))
+                    {
+                        receivedAvatarRev = cachedAvatarRev ?? string.Empty;
+                    }
+
+                    dict_remoteAvatarIdByPlayerId[playerId] = receivedAvatarId;
+                    dict_remoteAvatarRevByPlayerId[playerId] = receivedAvatarRev;
+                }
+
+                if (!dict_lastLoggedRemoteAvatarIdByPlayerId.TryGetValue(playerId, out string lastLoggedAvatarId) ||
+                    !string.Equals(lastLoggedAvatarId, receivedAvatarId, StringComparison.Ordinal))
+                {
+                    dict_lastLoggedRemoteAvatarIdByPlayerId[playerId] = receivedAvatarId;
+                    Debug.Log("REMOTE_STATE id=" + receivedAvatarId + " playerId=" + SafeForLog(playerId) +
+                              AvatarValidationSyncHook.CorrelationSuffix(
+                                  playerId: playerId,
+                                  roomId: string.IsNullOrWhiteSpace(state.roomId) && wsClient != null ? wsClient.RoomId : state.roomId,
+                                  sequence: state.sequence.ToString(),
+                                  avatarId: receivedAvatarId,
+                                  avatarRev: receivedAvatarRev));
+                }
+            }
+            else
+            {
+                Debug.Log("REMOTE_STATE id=" + receivedAvatarId + " playerId=" + SafeForLog(receivedPlayerId) +
+                          AvatarValidationSyncHook.CorrelationSuffix(
+                              playerId: receivedPlayerId,
+                              roomId: string.IsNullOrWhiteSpace(state.roomId) && wsClient != null ? wsClient.RoomId : state.roomId,
+                              sequence: state.sequence.ToString(),
+                              avatarId: receivedAvatarId,
+                              avatarRev: receivedAvatarRev));
+            }
+
+            state.avatarId = receivedAvatarId;
+            state.avatarRev = receivedAvatarRev;
+
             if (!CanApplyRemoteState(state)) return;
 
-            string playerId = state.ResolvePlayerId();
             ClearSuppressedRemoteRespawn(playerId, "dedicated_state_received");
+            CancelPendingDedicatedLeftAfterFreshState(playerId, "dedicated_state_received");
+
             string displayName = ResolveRemoteDisplayName(playerId, state.userName);
-            dict_remoteLastSeenTimeByPlayerId[playerId] = Time.unscaledTime;
+            bool isFirstDedicatedStateForUi = !dict_remoteLastSeenTimeByPlayerId.ContainsKey(playerId) &&
+                                              !set_remoteJoinedUiShownByPlayerId.Contains(playerId);
+
+            float stateReceivedAt = Time.unscaledTime;
+            dict_remoteLastSeenTimeByPlayerId[playerId] = stateReceivedAt;
+            dict_remoteLastDedicatedStateTimeByPlayerId[playerId] = stateReceivedAt;
             dict_remoteNamesByPlayerId[playerId] = displayName;
+
+            if (emitJoinedFromFirstDedicatedState && isFirstDedicatedStateForUi)
+            {
+                EmitDedicatedRemotePlayerJoinedForUi(playerId, displayName, "dedicated_state_first_seen");
+            }
+
+            bool reactivatedAfterSilence =
+                threeDModeController.SetRemotePlayerActive(playerId, true);
 
             threeDModeController.SpawnOrUpdateRemotePlayer(playerId, displayName, state.Position, state.Rotation);
 
+            if (reactivatedAfterSilence)
+            {
+                Log(
+                    "Remote player reactivated after fresh dedicated state | playerId=" +
+                    SafeForLog(playerId) +
+                    " | sequence=" +
+                    state.sequence
+                );
+            }
+
             if (logRemoteApply)
             {
-                Log("Remote player view updated | playerId=" + SafeForLog(playerId) + " | sequence=" + state.sequence + " | pos=" + state.Position);
+                Log("Remote player view updated | playerId=" + SafeForLog(playerId) +
+                    " | sequence=" + state.sequence +
+                    " | pos=" + state.Position +
+                    " | avatarId=" + AvatarValidationSyncHook.FormatValue(receivedAvatarId) +
+                    " | avatarRev=" + AvatarValidationSyncHook.FormatValue(receivedAvatarRev) +
+                    AvatarValidationSyncHook.CorrelationSuffix(
+                        playerId: playerId,
+                        roomId: string.IsNullOrWhiteSpace(state.roomId) && wsClient != null ? wsClient.RoomId : state.roomId,
+                        sequence: state.sequence.ToString(),
+                        avatarId: receivedAvatarId,
+                        avatarRev: receivedAvatarRev));
+            }
+
+            if (!string.IsNullOrEmpty(receivedAvatarId))
+            {
+                MetaAvatarNetSync remoteNetSync = ResolveRemoteAvatarNetSync(playerId);
+                if (remoteNetSync != null)
+                {
+                    RequestRemoteAvatarApply(playerId, remoteNetSync, receivedAvatarId, receivedAvatarRev, state.sequence);
+                }
+                else
+                {
+                    Debug.Log("FAIL id=" + receivedAvatarId + " reason=remote_player_not_found");
+                }
+            }
+        }
+
+        //* Applies a remote avatar selection only once MetaAvatarNetSync confirms success.
+        private void RequestRemoteAvatarApply(
+            string playerId,
+            MetaAvatarNetSync remoteNetSync,
+            string avatarId,
+            string avatarRev,
+            long sequence = 0)
+        {
+            if (string.IsNullOrWhiteSpace(playerId) ||
+                remoteNetSync == null ||
+                string.IsNullOrWhiteSpace(avatarId))
+            {
+                return;
+            }
+
+            string safePlayerId = playerId.Trim();
+            string safeAvatarId = avatarId.Trim();
+            string safeAvatarRev = string.IsNullOrWhiteSpace(avatarRev)
+                ? string.Empty
+                : avatarRev.Trim();
+            string avatarKey =
+                remoteNetSync.GetInstanceID() + "|" + safeAvatarId + "|" + safeAvatarRev;
+
+            if (dict_appliedRemoteAvatarKeyByPlayerId.TryGetValue(safePlayerId, out string appliedKey) &&
+                string.Equals(appliedKey, avatarKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (IsRemoteAvatarSelectionApplied(remoteNetSync, safeAvatarId, safeAvatarRev))
+            {
+                dict_appliedRemoteAvatarKeyByPlayerId[safePlayerId] = avatarKey;
+                return;
+            }
+
+            // A pending or failed attempt must not poison retries for the same selection.
+            dict_appliedRemoteAvatarKeyByPlayerId.Remove(safePlayerId);
+            Debug.Log("REMOTE_APPLY id=" + safeAvatarId + " playerId=" + SafeForLog(safePlayerId) +
+                      AvatarValidationSyncHook.CorrelationSuffix(
+                          playerId: safePlayerId,
+                          roomId: wsClient != null ? wsClient.RoomId : null,
+                          sequence: sequence > 0 ? sequence.ToString() : null,
+                          avatarId: safeAvatarId,
+                          avatarRev: safeAvatarRev,
+                          extra: "remotePlayerObject=" + remoteNetSync.gameObject.name));
+            remoteNetSync.ApplyRemoteAvatarSelection(safeAvatarId, safeAvatarRev);
+
+            // Local/entry applies complete synchronously; downloads record success on the
+            // next state update after MetaAvatarNetSync commits the selection.
+            if (IsRemoteAvatarSelectionApplied(remoteNetSync, safeAvatarId, safeAvatarRev))
+            {
+                dict_appliedRemoteAvatarKeyByPlayerId[safePlayerId] = avatarKey;
+            }
+        }
+
+        static bool IsRemoteAvatarSelectionApplied(
+            MetaAvatarNetSync remoteNetSync,
+            string avatarId,
+            string avatarRev)
+        {
+            if (remoteNetSync == null) return false;
+
+            string selectedId = remoteNetSync.SelectedProductId ?? string.Empty;
+            string selectedRev = remoteNetSync.SelectedProductRevision ?? string.Empty;
+            return string.Equals(selectedId, avatarId ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(selectedRev, avatarRev ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        //* این تابع فقط کش آواتار یک ریموت حذف شده را پاک می کند.
+        private void ClearRemoteAvatarCacheForPlayer(string playerId)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            string safePlayerId = playerId.Trim();
+            dict_remoteAvatarIdByPlayerId.Remove(safePlayerId);
+            dict_remoteAvatarRevByPlayerId.Remove(safePlayerId);
+            dict_lastLoggedRemoteAvatarIdByPlayerId.Remove(safePlayerId);
+            dict_appliedRemoteAvatarKeyByPlayerId.Remove(safePlayerId);
+        }
+
+        //* این تابع کش آواتار همه ریموت ها را هنگام پاکسازی یا قطع اتصال پاک می کند.
+        private void ClearAllRemoteAvatarCaches()
+        {
+            dict_remoteAvatarIdByPlayerId.Clear();
+            dict_remoteAvatarRevByPlayerId.Clear();
+            dict_lastLoggedRemoteAvatarIdByPlayerId.Clear();
+            dict_appliedRemoteAvatarKeyByPlayerId.Clear();
+        }
+
+        //* این تابع یک MetaAvatarNetSync روی یک ریموت پلیر پیدا می کند (Applier غیرلوکال).
+        MetaAvatarNetSync ResolveRemoteAvatarNetSync(string playerId)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return null;
+
+            GameObject remoteGame = FindRemotePlayerGameObject(playerId);
+            if (remoteGame == null) return null;
+
+            MetaAvatarNetSync netSync = remoteGame.GetComponent<MetaAvatarNetSync>();
+            if (netSync == null) netSync = remoteGame.GetComponentInChildren<MetaAvatarNetSync>(true);
+            if (netSync == null) netSync = remoteGame.AddComponent<MetaAvatarNetSync>();
+            if (netSync == null) return null;
+
+            MetaAvatarApplier applier = netSync.GetComponent<MetaAvatarApplier>();
+            if (applier == null) applier = netSync.GetComponentInChildren<MetaAvatarApplier>(true);
+            if (applier == null) applier = remoteGame.GetComponent<MetaAvatarApplier>();
+            if (applier == null) applier = remoteGame.GetComponentInChildren<MetaAvatarApplier>(true);
+            if (applier == null) applier = netSync.gameObject.AddComponent<MetaAvatarApplier>();
+
+            if (applier != null && applier.VisualRoot == null)
+            {
+                Transform visual = remoteGame.transform.Find("Visual");
+                applier.VisualRoot = visual != null ? visual : remoteGame.transform;
+            }
+
+            return netSync;
+        }
+
+        static string SanitizeRemoteObjectName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "Player";
+            return value.Trim()
+                .Replace("/", "_").Replace("\\", "_").Replace(":", "_").Replace("*", "_")
+                .Replace("?", "_").Replace("\"", "_").Replace("<", "_").Replace(">", "_").Replace("|", "_");
+        }
+
+        GameObject FindRemotePlayerGameObject(string playerId)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return null;
+            string safePlayerId = playerId.Trim();
+
+            // 1) Authoritative lookup: G7ThreeDModeController owns the remote map.
+            if (threeDModeController != null &&
+                threeDModeController.TryGetRemotePlayerObject(safePlayerId, out GameObject mappedPlayer) &&
+                mappedPlayer != null)
+            {
+                return mappedPlayer;
+            }
+
+            // 2) Fallback: Remote_Player_* clones matched by id or cached display name.
+            dict_remoteNamesByPlayerId.TryGetValue(safePlayerId, out string cachedDisplayName);
+            string displayName = ResolveRemoteDisplayName(safePlayerId, null);
+            string expectedObjectName = "Remote_Player_" + SanitizeRemoteObjectName(displayName);
+            string safeIdToken = SanitizeRemoteObjectName(safePlayerId);
+            string safeDisplayToken = SanitizeRemoteObjectName(cachedDisplayName ?? displayName);
+
+            GameObject[] all = UnityEngine.Object.FindObjectsOfType<GameObject>(true);
+            GameObject partialMatch = null;
+            for (int i = 0; i < all.Length; i++)
+            {
+                GameObject candidate = all[i];
+                if (candidate == null) continue;
+                if (!candidate.name.StartsWith("Remote_Player_", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (string.Equals(candidate.name, expectedObjectName, StringComparison.OrdinalIgnoreCase))
+                    return candidate;
+
+                if (candidate.name.IndexOf(safePlayerId, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return candidate;
+
+                if (candidate.name.IndexOf(safeIdToken, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return candidate;
+
+                if (partialMatch == null &&
+                    !string.IsNullOrWhiteSpace(safeDisplayToken) &&
+                    candidate.name.IndexOf(safeDisplayToken, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    partialMatch = candidate;
+                }
+            }
+
+            return partialMatch;
+        }
+
+        //* این تابع پیام محلی (از MetaAvatarNetSync) را به عنوان انتخاب لوکال ثبت می کند.
+        public void PublishLocalAvatar(string avatarId, string avatarRevision)
+        {
+            if (string.IsNullOrWhiteSpace(avatarId)) return;
+
+            string safeAvatarId = avatarId.Trim();
+            string safeAvatarRevision = string.IsNullOrWhiteSpace(avatarRevision)
+                ? string.Empty
+                : avatarRevision.Trim();
+
+            lastPublishedAvatarId = safeAvatarId;
+            lastPublishedAvatarRevision = safeAvatarRevision;
+            localAvatarId = safeAvatarId;
+            localAvatarRevision = safeAvatarRevision;
+            if (wsClient != null)
+            {
+                wsClient.CacheLocalAvatar(safeAvatarId, safeAvatarRevision);
+            }
+
+            ForceLocalAvatarPublish();
+            Debug.Log("PUBLISH id=" + safeAvatarId +
+                      AvatarValidationSyncHook.CorrelationSuffix(
+                          playerId: wsClient != null ? wsClient.PlayerId : null,
+                          roomId: wsClient != null ? wsClient.RoomId : null,
+                          avatarId: safeAvatarId,
+                          avatarRev: safeAvatarRevision));
+            Log("Local avatar published through the dedicated publisher | avatarId=" + safeAvatarId +
+                " | rev=" + AvatarValidationSyncHook.FormatValue(lastPublishedAvatarRevision) +
+                AvatarValidationSyncHook.CorrelationSuffix(
+                    playerId: wsClient != null ? wsClient.PlayerId : null,
+                    roomId: wsClient != null ? wsClient.RoomId : null,
+                    avatarId: safeAvatarId,
+                    avatarRev: safeAvatarRevision));
+        }
+
+        void ForceLocalAvatarPublish()
+        {
+            // Make the next local state send include the avatar selection even
+            // when position/rotation are unchanged.
+            hasLastSentState = false;
+            nextSendTime = 0f;
+            ResolveLocalAvatarSelection();
+        }
+
+        void ResolveLocalAvatarSelection()
+        {
+            if (!string.IsNullOrWhiteSpace(lastPublishedAvatarId))
+            {
+                localAvatarId = lastPublishedAvatarId.Trim();
+                localAvatarRevision = string.IsNullOrWhiteSpace(lastPublishedAvatarRevision)
+                    ? string.Empty
+                    : lastPublishedAvatarRevision.Trim();
+            }
+            else
+            {
+                if (threeDModeController == null) return;
+                Transform localTransform = threeDModeController.GetLocalPlayerTransform();
+                if (localTransform == null) return;
+
+                MetaAvatarNetSync netSync = localTransform.GetComponent<MetaAvatarNetSync>();
+                if (netSync == null) netSync = localTransform.GetComponentInChildren<MetaAvatarNetSync>(true);
+                if (netSync == null) return;
+
+                string resolvedId = string.IsNullOrWhiteSpace(netSync.SelectedProductId)
+                    ? string.Empty
+                    : netSync.SelectedProductId.Trim();
+                if (string.IsNullOrEmpty(resolvedId))
+                {
+                    localAvatarId = string.Empty;
+                    localAvatarRevision = string.Empty;
+                    return;
+                }
+
+                localAvatarId = resolvedId;
+                localAvatarRevision = string.IsNullOrWhiteSpace(netSync.SelectedProductRevision)
+                    ? string.Empty
+                    : netSync.SelectedProductRevision.Trim();
+            }
+
+            if (wsClient != null && !string.IsNullOrWhiteSpace(localAvatarId))
+            {
+                wsClient.CacheLocalAvatar(localAvatarId, localAvatarRevision);
+            }
+        }
+
+        void BindLocalAvatarPublisher()
+        {
+            if (wsClient == null || !wsClient.IsAuthenticated) return;
+
+            Transform localTransform = threeDModeController != null ? threeDModeController.GetLocalPlayerTransform() : null;
+            if (localTransform == null) return;
+
+            MetaAvatarNetSync netSync = localTransform.GetComponent<MetaAvatarNetSync>();
+            if (netSync == null) netSync = localTransform.GetComponentInChildren<MetaAvatarNetSync>(true);
+            if (netSync != null)
+            {
+                netSync.BindLocalPublisher(this);
+                Log("Local avatar publisher bound | avatarId=" + localAvatarId + " | rev=" + localAvatarRevision);
             }
         }
 
@@ -392,12 +997,25 @@ namespace Network_A.DedicatedGameServer.Client
 
             string playerId = evt.ResolvePlayerId();
             if (string.IsNullOrWhiteSpace(playerId)) return;
+
             playerId = playerId.Trim();
             if (IsLocalPlayer(playerId)) return;
 
             ClearSuppressedRemoteRespawn(playerId, "dedicated_join_received");
-            dict_remoteNamesByPlayerId[playerId] = ResolveRemoteDisplayName(playerId, evt.userName);
+            ClearPendingDedicatedLeft(playerId, "dedicated_join_received");
+            set_remoteBrowserHiddenPlayerIds.Remove(playerId);
+
+            string displayName = ResolveRemoteDisplayName(playerId, evt.userName);
+            dict_remoteNamesByPlayerId[playerId] = displayName;
             dict_remoteLastSeenTimeByPlayerId[playerId] = Time.unscaledTime;
+
+            if (emitJoinedFromDedicatedPresenceEvent)
+            {
+                EmitDedicatedRemotePlayerJoinedForUi(playerId, displayName, "dedicated_presence_joined");
+            }
+
+            EmitDedicatedRoomOnlineCountForUi(evt.onlineCount, "dedicated_presence_joined");
+
             Log("Remote player joined cached | playerId=" + SafeForLog(playerId));
         }
 
@@ -408,11 +1026,71 @@ namespace Network_A.DedicatedGameServer.Client
 
             string playerId = evt.ResolvePlayerId();
             if (string.IsNullOrWhiteSpace(playerId)) return;
+
             playerId = playerId.Trim();
             if (IsLocalPlayer(playerId)) return;
 
+            set_remoteBrowserHiddenPlayerIds.Remove(playerId);
+
+            EmitDedicatedRoomOnlineCountForUi(evt.onlineCount, "dedicated_presence_left");
+            MarkDedicatedRemotePlayerLeftPending(playerId, evt.reason);
+
+            if (confirmDedicatedLeftByStateTimeout)
+            {
+                Log("Remote player_left pending until dedicated state timeout. playerId=" + SafeForLog(playerId) + " | reason=" + SafeForLog(evt.reason));
+                return;
+            }
+
+            if (!useServerLeaveAsPrimaryRemoteRemoval)
+            {
+                Log("Remote player_left deferred to state timeout because dedicated state stream is source of truth. playerId=" + SafeForLog(playerId) + " | reason=" + SafeForLog(evt.reason));
+                return;
+            }
+
+            string displayName = ResolveRemoteDisplayName(playerId, string.Empty);
             RemoveRemotePlayerFromDedicatedView(playerId, "leave");
+            EmitDedicatedRemotePlayerLeftForUi(playerId, displayName, "dedicated_presence_left");
             SuppressRemoteRespawn(playerId, evt.reason);
+        }
+
+        //* این تابع وضعیت hidden تایید شده توسط سرور را برای نمایش مشترک WebGL و Windows اعمال می کند.
+        private void HandleRemotePlayerVisibilityChanged(
+            DedicatedRemotePlayerVisibilityEvent evt)
+        {
+            if (evt == null) return;
+            if (!MatchesCurrentDedicatedRoom(evt.roomId)) return;
+
+            string playerId = evt.ResolvePlayerId();
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            playerId = playerId.Trim();
+            if (IsLocalPlayer(playerId)) return;
+
+            float now = Time.unscaledTime;
+
+            if (evt.hidden)
+            {
+                set_remoteBrowserHiddenPlayerIds.Add(playerId);
+            }
+            else
+            {
+                set_remoteBrowserHiddenPlayerIds.Remove(playerId);
+            }
+
+            dict_remoteLastSeenTimeByPlayerId[playerId] = now;
+            dict_remoteLastDedicatedStateTimeByPlayerId[playerId] = now;
+
+            bool reactivated =
+                threeDModeController != null &&
+                threeDModeController.SetRemotePlayerActive(playerId, true);
+
+            Log(
+                "Remote browser visibility applied | playerId=" +
+                SafeForLog(playerId) +
+                " | hidden=" +
+                evt.hidden +
+                " | reactivated=" +
+                reactivated);
         }
 
         //* این تابع اسنپ شات ذخیره شده ریسیور را روی صحنه اعمال می کند.
@@ -425,10 +1103,24 @@ namespace Network_A.DedicatedGameServer.Client
             {
                 HandleRemotePlayerStateReceived(snapshot[i]);
             }
+
+            List<DedicatedRemotePlayerVisibilityEvent> visibilitySnapshot =
+                remoteStateReceiver.CreateVisibilitySnapshot();
+
+            for (int i = 0; i < visibilitySnapshot.Count; i++)
+            {
+                HandleRemotePlayerVisibilityChanged(visibilitySnapshot[i]);
+            }
         }
 
         //* این تابع ارسال وضعیت لوکال را فعال می کند.
         public void StartLocalStateSending()
+        {
+            StartLocalStateSending(Math.Max(0L, localSequence));
+        }
+
+        //* این تابع ارسال وضعیت لوکال را با ادامه سیکوئنس معتبر قبلی یا سرور فعال می کند.
+        private void StartLocalStateSending(long initialSequence)
         {
             if (wsClient == null || !wsClient.IsAuthenticated)
             {
@@ -451,8 +1143,12 @@ namespace Network_A.DedicatedGameServer.Client
             localSendCts = new CancellationTokenSource();
             isDedicatedGameplayActive = true;
             nextSendTime = 0f;
-            ResetLocalSendState();
-            Log("Dedicated local state sender started.");
+            ResetLocalSendState(initialSequence);
+
+            Log(
+                "Dedicated local state sender started | initialSequence=" +
+                localSequence
+            );
         }
 
         //* این تابع ارسال وضعیت لوکال را متوقف می کند.
@@ -517,12 +1213,15 @@ namespace Network_A.DedicatedGameServer.Client
                 float dt = Mathf.Max(0.0001f, Time.unscaledTime - lastStateHeartbeatSendTime);
                 if (hasLastSentState) velocity = (position - lastSentPosition) / dt;
 
+                ResolveLocalAvatarSelection();
                 bool sent = await wsClient.SendPlayerStateAsync(
                     position,
                     rotation,
                     velocity,
                     localSequence,
-                    localSendCts != null ? localSendCts.Token : CancellationToken.None);
+                    localSendCts != null ? localSendCts.Token : CancellationToken.None,
+                    localAvatarId,
+                    localAvatarRevision);
 
                 if (sent)
                 {
@@ -532,10 +1231,22 @@ namespace Network_A.DedicatedGameServer.Client
                     hasLastSentState = true;
                 }
 
-                if (logLocalSend)
+                if (logLocalSend || AvatarValidationSyncHook.CorrelationEnabled)
                 {
-                    Log("Local player_state sent | sequence=" + localSequence + " | sent=" + sent + " | pos=" + position);
+                    Log("Local player_state sent | sequence=" + localSequence +
+                        " | sent=" + sent +
+                        " | pos=" + position +
+                        " | avatarId=" + AvatarValidationSyncHook.FormatValue(localAvatarId) +
+                        " | avatarRev=" + AvatarValidationSyncHook.FormatValue(localAvatarRevision) +
+                        AvatarValidationSyncHook.CorrelationSuffix(
+                            playerId: wsClient != null ? wsClient.PlayerId : null,
+                            roomId: wsClient != null ? wsClient.RoomId : null,
+                            sequence: localSequence.ToString(),
+                            avatarId: localAvatarId,
+                            avatarRev: localAvatarRevision));
                 }
+
+                LogLocalMovementSendToLogText(sent, position, rotation, velocity);
 
                 return sent;
             }
@@ -564,12 +1275,17 @@ namespace Network_A.DedicatedGameServer.Client
         }
 
         //* این تابع وضعیت ارسال لوکال را ریست می کند.
-        private void ResetLocalSendState()
+        private void ResetLocalSendState(long initialSequence = 0)
         {
             hasLastSentState = false;
-            localSequence = 0;
+            localSequence = Math.Max(0L, initialSequence);
             lastStateHeartbeatSendTime = Time.unscaledTime;
-            Transform localTransform = threeDModeController != null ? threeDModeController.GetLocalPlayerTransform() : null;
+
+            Transform localTransform =
+                threeDModeController != null
+                    ? threeDModeController.GetLocalPlayerTransform()
+                    : null;
+
             if (localTransform != null)
             {
                 lastSentPosition = localTransform.position;
@@ -591,11 +1307,185 @@ namespace Network_A.DedicatedGameServer.Client
             return true;
         }
 
+        //* این تابع فقط چرخه عمر تب WebGL محلی را تشخیص می دهد و رفتار Windows را تغییر نمی دهد.
+        private bool HandleLocalWebGLVisibilityLifecycle()
+        {
+            if (wsClient == null) return false;
+
+            if (!wsClient.TryGetWebGLDocumentVisibility(
+                    out int revision,
+                    out bool hidden))
+            {
+                return false;
+            }
+
+            if (!hasWebGLVisibilityRevision)
+            {
+                hasWebGLVisibilityRevision = true;
+                lastWebGLVisibilityRevision = revision;
+                return hidden;
+            }
+
+            if (revision == lastWebGLVisibilityRevision)
+            {
+                return hidden;
+            }
+
+            lastWebGLVisibilityRevision = revision;
+
+            if (!hidden)
+            {
+                RestoreRemoteStateWindowsAfterWebGLResume();
+                ForceImmediateLocalStateAfterWebGLResume();
+            }
+
+            return hidden;
+        }
+
+        //* این تابع هنگام برگشت تب WebGL پنجره زمانی ریموت ها را تازه می کند تا قبل از پردازش صف پیام ها خاموش نشوند.
+        private void RestoreRemoteStateWindowsAfterWebGLResume()
+        {
+            float now = Time.unscaledTime;
+            HashSet<string> playerIds = new HashSet<string>();
+
+            foreach (string playerId in dict_remoteLastSeenTimeByPlayerId.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(playerId))
+                {
+                    playerIds.Add(playerId);
+                }
+            }
+
+            foreach (string playerId in dict_remoteLastDedicatedStateTimeByPlayerId.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(playerId))
+                {
+                    playerIds.Add(playerId);
+                }
+            }
+
+            foreach (string playerId in playerIds)
+            {
+                dict_remoteLastSeenTimeByPlayerId[playerId] = now;
+                dict_remoteLastDedicatedStateTimeByPlayerId[playerId] = now;
+                threeDModeController?.SetRemotePlayerActive(playerId, true);
+            }
+
+            nextRemoteDeactivateCheckTime =
+                now + Mathf.Max(0.25f, remotePlayerDeactivateCheckIntervalSeconds);
+
+            nextRemoteTimeoutCheckTime =
+                now + Mathf.Max(0.25f, remoteTimeoutCheckIntervalSeconds);
+
+            Log(
+                "WebGL visibility resumed. Remote state windows restored before timeout checks | count=" +
+                playerIds.Count);
+        }
+
+        //* این تابع بعد از Visible شدن تب، یک player_state تازه را در اولین فرصت ارسال می کند.
+        private void ForceImmediateLocalStateAfterWebGLResume()
+        {
+            if (!isDedicatedGameplayActive) return;
+            if (wsClient == null || !wsClient.IsAuthenticated) return;
+
+            hasLastSentState = false;
+            nextSendTime = 0f;
+            lastStateHeartbeatSendTime = 0f;
+
+            Log("WebGL visibility resumed. Immediate local player_state requested.");
+        }
+
+        //* این تابع بعد از سکوت امن وضعیت، نمایش ریموت را موقتاً غیرفعال می‌کند ولی شیء را تا پایان مهلت بازیابی نگه می‌دارد.
+        private void DeactivateStateSilentRemotePlayers()
+        {
+            if (!deactivateRemotePlayerWhenStateSilent) return;
+            if (threeDModeController == null) return;
+            if (Time.unscaledTime < nextRemoteDeactivateCheckTime) return;
+
+            nextRemoteDeactivateCheckTime =
+                Time.unscaledTime +
+                Mathf.Max(0.1f, remotePlayerDeactivateCheckIntervalSeconds);
+
+            if (dict_remoteLastDedicatedStateTimeByPlayerId.Count <= 0) return;
+
+            if (ShouldPreserveRemoteVisibilityDuringConnectionRecovery())
+            {
+                PreserveRemoteVisibilityDuringConnectionRecovery("dedicated_state_silence_guard");
+                return;
+            }
+
+            // همان رفتار آزموده‌شده قبلی حفظ می‌شود: سکوت وضعیت پس از آستانه امن،
+            // فقط نمایش ریموت را موقتاً غیرفعال می‌کند و شیء تا پایان مهلت ۲۱۰ ثانیه‌ای نگه داشته می‌شود.
+
+            float silenceSeconds = ResolveRemotePlayerDeactivateSilenceSeconds();
+            float now = Time.unscaledTime;
+
+            foreach (KeyValuePair<string, float> pair in dict_remoteLastDedicatedStateTimeByPlayerId)
+            {
+                if (set_remoteBrowserHiddenPlayerIds.Contains(pair.Key)) continue;
+                if (now - pair.Value <= silenceSeconds) continue;
+
+                bool changed =
+                    threeDModeController.SetRemotePlayerActive(
+                        pair.Key,
+                        false
+                    );
+
+                if (!changed) continue;
+
+                Log(
+                    "Remote player temporarily deactivated after dedicated state silence | playerId=" +
+                    SafeForLog(pair.Key) +
+                    " | silenceSeconds=" +
+                    (now - pair.Value).ToString("F2") +
+                    " | thresholdSeconds=" +
+                    silenceSeconds.ToString("F2")
+                );
+            }
+        }
+
+        //* این تابع بازه امن غیرفعال سازی را طوری محاسبه می کند که یک هارت بیت دیررس سالم باعث خاموش و روشن شدن اشتباه نشود.
+        private float ResolveRemotePlayerDeactivateSilenceSeconds()
+        {
+            float configuredSeconds =
+                Mathf.Max(
+                    1f,
+                    remotePlayerDeactivateAfterStateSilenceSeconds
+                );
+
+            float heartbeatIntervalSeconds =
+                Mathf.Max(
+                    1f,
+                    unchangedStateHeartbeatSeconds
+                );
+
+            float deactivateCheckIntervalSeconds =
+                Mathf.Max(
+                    0.1f,
+                    remotePlayerDeactivateCheckIntervalSeconds
+                );
+
+            float heartbeatSafeSeconds =
+                heartbeatIntervalSeconds * 2.5f +
+                deactivateCheckIntervalSeconds;
+
+            return Mathf.Max(
+                configuredSeconds,
+                heartbeatSafeSeconds
+            );
+        }
+
         //* این تابع ریموت پلیرهایی را که مدتی وضعیت نفرستاده اند حذف می کند.
         private void RemoveTimedOutRemotePlayers()
         {
             if (!removeRemotePlayersWhenStateTimeout) return;
             if (Time.unscaledTime < nextRemoteTimeoutCheckTime) return;
+
+
+            if (ProcessPendingDedicatedLeftConfirmations())
+            {
+                return;
+            }
 
             nextRemoteTimeoutCheckTime = Time.unscaledTime + Mathf.Max(0.25f, remoteTimeoutCheckIntervalSeconds);
             if (dict_remoteLastSeenTimeByPlayerId.Count <= 0) return;
@@ -606,11 +1496,12 @@ namespace Network_A.DedicatedGameServer.Client
                 return;
             }
 
-            float timeoutSeconds = Mathf.Max(1f, remotePlayerStateTimeoutSeconds);
+            float timeoutSeconds = Mathf.Max(1f, remotePlayerStateTimeoutSeconds, remotePlayerReconnectGraceSeconds);
             List<string> timedOutPlayerIds = null;
 
             foreach (KeyValuePair<string, float> pair in dict_remoteLastSeenTimeByPlayerId)
             {
+                if (set_remoteBrowserHiddenPlayerIds.Contains(pair.Key)) continue;
                 if (Time.unscaledTime - pair.Value <= timeoutSeconds) continue;
                 if (timedOutPlayerIds == null) timedOutPlayerIds = new List<string>();
                 timedOutPlayerIds.Add(pair.Key);
@@ -623,6 +1514,23 @@ namespace Network_A.DedicatedGameServer.Client
                 string playerId = timedOutPlayerIds[i];
                 RemoveRemotePlayerFromDedicatedView(playerId, "timeout");
             }
+        }
+
+        //* این تابع پس از آماده شدن دوباره ریل تایم، فلگ قدیمی بازیابی را در صورت زنده بودن اتصال ددیکیتد پاک می کند.
+        private void HandleRealtimeReadyAfterRecovery()
+        {
+            if (!realtimeReconnectInProgress) return;
+            if (wsClient == null || !wsClient.IsConnected || !wsClient.IsAuthenticated) return;
+            if (realtimeRoomGameServerManager == null || !realtimeRoomGameServerManager.IsJoinedRoom) return;
+            MarkRealtimeReconnectRecovered("realtime_ready_while_dedicated_alive");
+        }
+
+        //* این تابع پس از ورود دوباره به همان روم، بازیابی ریموت ها را در صورت سالم بودن ددیکیتد نهایی می کند.
+        private void HandleRealtimeRoomJoinedAfterRecovery(string roomId)
+        {
+            if (!realtimeReconnectInProgress) return;
+            if (wsClient == null || !wsClient.IsConnected || !wsClient.IsAuthenticated) return;
+            MarkRealtimeReconnectRecovered("realtime_room_rejoined_while_dedicated_alive:" + SafeForLog(roomId));
         }
 
         //* این تابع هنگام قطع موقت ریل تایم، حذف تایم اوت ریموت ها را متوقف می کند.
@@ -643,6 +1551,7 @@ namespace Network_A.DedicatedGameServer.Client
             realtimeReconnectFailedPermanently = true;
             isDedicatedGameplayActive = false;
             StopLocalStateSending("realtime_reconnect_failed_permanently");
+            ClearAllRemoteAvatarCaches();
 
             if (!clearRemotePlayersAfterPermanentReconnectFailure)
             {
@@ -678,17 +1587,30 @@ namespace Network_A.DedicatedGameServer.Client
         //* این تابع زمان آخرین دریافت ریموت ها را تازه می کند تا بلافاصله بعد از برگشت اتصال حذف نشوند.
         private void RefreshRemoteTimeoutWindow(string reason)
         {
-            if (dict_remoteLastSeenTimeByPlayerId.Count <= 0) return;
+            HashSet<string> playerIds = new HashSet<string>();
 
-            List<string> keys = new List<string>(dict_remoteLastSeenTimeByPlayerId.Keys);
-            float now = Time.unscaledTime;
-
-            for (int i = 0; i < keys.Count; i++)
+            foreach (string playerId in dict_remoteLastSeenTimeByPlayerId.Keys)
             {
-                dict_remoteLastSeenTimeByPlayerId[keys[i]] = now;
+                if (!string.IsNullOrWhiteSpace(playerId)) playerIds.Add(playerId);
             }
 
-            Log("Remote timeout window refreshed | reason=" + SafeForLog(reason) + " | count=" + keys.Count);
+            foreach (string playerId in dict_remoteLastDedicatedStateTimeByPlayerId.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(playerId)) playerIds.Add(playerId);
+            }
+
+            if (playerIds.Count <= 0) return;
+
+            float now = Time.unscaledTime;
+
+            foreach (string playerId in playerIds)
+            {
+                dict_remoteLastSeenTimeByPlayerId[playerId] = now;
+                dict_remoteLastDedicatedStateTimeByPlayerId[playerId] = now;
+                threeDModeController?.SetRemotePlayerActive(playerId, true);
+            }
+
+            Log("Remote timeout window refreshed | reason=" + SafeForLog(reason) + " | count=" + playerIds.Count);
         }
 
         //* این تابع تشخیص می دهد آیا حذف تایم اوت ریموت ها فعلاً باید متوقف شود یا نه.
@@ -696,7 +1618,6 @@ namespace Network_A.DedicatedGameServer.Client
         {
             if (realtimeReconnectFailedPermanently) return false;
             if (preserveRemotePlayersDuringRealtimeReconnect && realtimeReconnectInProgress) return true;
-            if (useServerLeaveAsPrimaryRemoteRemoval && IsDedicatedSessionStillAliveOrRecovering()) return true;
             return false;
         }
 
@@ -714,16 +1635,63 @@ namespace Network_A.DedicatedGameServer.Client
         //* این تابع دلیل قطع ددیکیتد را از نظر خروج دستی کاربر بررسی می کند.
         private bool IsManualDedicatedDisconnectReason(string reason)
         {
-            if (string.IsNullOrWhiteSpace(reason)) return false;
+            if (string.IsNullOrWhiteSpace(reason))
+            {
+                return false;
+            }
 
             string value = reason.Trim().ToLowerInvariant();
-            if (value.Contains("manual_game_server_disconnect")) return true;
-            if (value.Contains("manual_dedicated_disconnect")) return true;
-            if (value.Contains("user_requested_game_server_disconnect")) return true;
-            if (value.Contains("user_requested_exit")) return true;
-            if (value.Contains("manual_disconnect")) return true;
-            if (value.Contains("disconnect_button")) return true;
-            if (value.Contains("realtime_room_left")) return true;
+
+            if (value.Contains("manual_game_server_disconnect"))
+            {
+                return true;
+            }
+
+            if (value.Contains("manual_dedicated_disconnect"))
+            {
+                return true;
+            }
+
+            if (value.Contains("user_requested_game_server_disconnect"))
+            {
+                return true;
+            }
+
+            if (value.Contains("user_requested_exit"))
+            {
+                return true;
+            }
+
+            if (value.Contains("user_exit_whole_game"))
+            {
+                return true;
+            }
+
+            if (value.Contains("exit_whole_game"))
+            {
+                return true;
+            }
+
+            if (value.Contains("application_quit"))
+            {
+                return true;
+            }
+
+            if (value.Contains("manual_disconnect"))
+            {
+                return true;
+            }
+
+            if (value.Contains("disconnect_button"))
+            {
+                return true;
+            }
+
+            if (value.Contains("realtime_room_left"))
+            {
+                return true;
+            }
+
             return false;
         }
 
@@ -733,6 +1701,89 @@ namespace Network_A.DedicatedGameServer.Client
             if (realtimeReconnectInProgress) return true;
             if (wsClient != null && (wsClient.IsConnected || wsClient.IsAuthenticated)) return true;
             return isDedicatedGameplayActive;
+        }
+
+        //* این تابع از لحظه شروع بررسی شبکه تا پایان ورود، ریل تایم و ددیکیتد، خاموش شدن ریموت ها را متوقف می کند.
+        private bool ShouldPreserveRemoteVisibilityDuringConnectionRecovery()
+        {
+            if (realtimeReconnectFailedPermanently) return false;
+            if (realtimeReconnectInProgress) return true;
+            if (GlobalMessageManager.HasActiveNetworkPriorityMessage) return true;
+            if (StartupNetworkSceneRouter.Instance != null && !StartupNetworkSceneRouter.IsOnline) return true;
+            if (RealtimeRoomGameServerManager.Instance != null && RealtimeRoomGameServerManager.Instance.IsRecoveryRunning) return true;
+
+            if (GlobalAuthManager.Instance != null)
+            {
+                GlobalAuthManager.AuthState authState = GlobalAuthManager.CurrentAuthState;
+                if (authState == GlobalAuthManager.AuthState.WaitingForNetwork || authState == GlobalAuthManager.AuthState.FetchingUser) return true;
+            }
+
+            if (wsClient != null && (!wsClient.IsConnected || !wsClient.IsAuthenticated)) return true;
+            return false;
+        }
+
+        //* این تابع هنگام نامطمئن بودن اتصال، زمان ریموت ها را تازه و نمایش آنها را فعال نگه می دارد.
+        private void PreserveRemoteVisibilityDuringConnectionRecovery(string reason)
+        {
+            HashSet<string> playerIds = new HashSet<string>();
+
+            foreach (string playerId in dict_remoteLastSeenTimeByPlayerId.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(playerId)) playerIds.Add(playerId);
+            }
+
+            foreach (string playerId in dict_remoteLastDedicatedStateTimeByPlayerId.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(playerId)) playerIds.Add(playerId);
+            }
+
+            if (playerIds.Count <= 0) return;
+
+            float now = Time.unscaledTime;
+
+            foreach (string playerId in playerIds)
+            {
+                dict_remoteLastSeenTimeByPlayerId[playerId] = now;
+                dict_remoteLastDedicatedStateTimeByPlayerId[playerId] = now;
+                threeDModeController?.SetRemotePlayerActive(playerId, true);
+            }
+
+            if (!verboseLogs || now < nextRemoteRecoveryPreserveLogTime) return;
+            nextRemoteRecoveryPreserveLogTime = now + Mathf.Max(1f, remoteTimeoutStaleLogIntervalSeconds);
+            Log("Remote players kept visible during connection recovery | count=" + playerIds.Count + " | reason=" + SafeForLog(reason));
+        }
+
+        //* این تابع فقط بازیابی واقعی همین کلاینت را برای نگه داشتن خروج در انتظار معتبر می داند.
+        private bool ShouldPreservePendingDedicatedLeftConfirmations()
+        {
+            if (realtimeReconnectFailedPermanently) return false;
+            if (StartupNetworkSceneRouter.Instance != null && !StartupNetworkSceneRouter.IsOnline) return true;
+
+            if (GlobalAuthManager.Instance != null)
+            {
+                GlobalAuthManager.AuthState authState = GlobalAuthManager.CurrentAuthState;
+                if (authState == GlobalAuthManager.AuthState.WaitingForNetwork || authState == GlobalAuthManager.AuthState.FetchingUser) return true;
+            }
+
+            if (realtimeRoomGameServerManager != null)
+            {
+                if (realtimeRoomGameServerManager.IsRecoveryRunning) return true;
+                if (!realtimeRoomGameServerManager.IsRealtimeReady || !realtimeRoomGameServerManager.IsJoinedRoom) return true;
+            }
+
+            if (wsClient == null || !wsClient.IsConnected || !wsClient.IsAuthenticated) return true;
+            return false;
+        }
+
+        //* این تابع زمان خروج های در انتظار را هنگام بازیابی تازه می کند تا قطع موقت به خروج قطعی تبدیل نشود.
+        private void RefreshPendingDedicatedLeftWindowsDuringRecovery()
+        {
+            if (dict_pendingDedicatedLeftTimeByPlayerId.Count <= 0) return;
+
+            List<string> playerIds = new List<string>(dict_pendingDedicatedLeftTimeByPlayerId.Keys);
+            float now = Time.unscaledTime;
+
+            for (int i = 0; i < playerIds.Count; i++) dict_pendingDedicatedLeftTimeByPlayerId[playerIds[i]] = now;
         }
 
         //* این تابع دلیل قطع را از نظر موقت یا خطای شبکه بودن بررسی می کند.
@@ -773,7 +1824,10 @@ namespace Network_A.DedicatedGameServer.Client
             List<string> knownPlayerIds = CollectKnownRemotePlayerIds();
             SuppressKnownRemotePlayersBeforeClear(reason);
             dict_remoteLastSeenTimeByPlayerId.Clear();
+            dict_remoteLastDedicatedStateTimeByPlayerId.Clear();
             dict_remoteNamesByPlayerId.Clear();
+            set_remoteBrowserHiddenPlayerIds.Clear();
+            ClearAllRemoteAvatarCaches();
 
             if (!shouldClearSceneRemotes)
             {
@@ -794,7 +1848,10 @@ namespace Network_A.DedicatedGameServer.Client
         private void ClearRemotePlayers()
         {
             dict_remoteLastSeenTimeByPlayerId.Clear();
+            dict_remoteLastDedicatedStateTimeByPlayerId.Clear();
             dict_remoteNamesByPlayerId.Clear();
+            set_remoteBrowserHiddenPlayerIds.Clear();
+            ClearAllRemoteAvatarCaches();
             threeDModeController?.ClearRemotePlayers();
         }
 
@@ -1160,16 +2217,178 @@ namespace Network_A.DedicatedGameServer.Client
             if (string.IsNullOrWhiteSpace(playerId)) return;
 
             string safePlayerId = playerId.Trim();
+            if (IsLocalPlayer(safePlayerId)) return;
+
             dict_remoteLastSeenTimeByPlayerId.Remove(safePlayerId);
+            dict_remoteLastDedicatedStateTimeByPlayerId.Remove(safePlayerId);
             dict_remoteNamesByPlayerId.Remove(safePlayerId);
+            ClearRemoteAvatarCacheForPlayer(safePlayerId);
+            dict_pendingDedicatedLeftTimeByPlayerId.Remove(safePlayerId);
+            dict_pendingDedicatedLeftReasonByPlayerId.Remove(safePlayerId);
+            set_remoteJoinedUiShownByPlayerId.Remove(safePlayerId);
+            set_remoteBrowserHiddenPlayerIds.Remove(safePlayerId);
             threeDModeController?.RemoveRemotePlayer(safePlayerId);
 
-            List<string> playerIds = new List<string> { safePlayerId };
-            int sceneSweepCount = ForceDestroySceneRemoteViews(playerIds, "single_remove_" + SafeForLog(reason), false);
+            Log("Remote player removed | playerId=" + SafeForLog(safePlayerId) + " | reason=" + SafeForLog(reason));
+        }
+        //* این تابع ورود واقعی ریموت را فقط از مسیر ددیکیتد به رابط کاربری اعلام می کند.
+        private void EmitDedicatedRemotePlayerJoinedForUi(string playerId, string displayName, string reason)
+        {
+            if (!emitDedicatedPresenceUiEvents) return;
+            if (string.IsNullOrWhiteSpace(playerId)) return;
 
-            Log("Remote player removed | reason=" + SafeForLog(reason) + " | playerId=" + SafeForLog(safePlayerId) + " | sceneSweep=" + sceneSweepCount);
+            string safePlayerId = playerId.Trim();
+            if (IsLocalPlayer(safePlayerId)) return;
+            if (set_remoteJoinedUiShownByPlayerId.Contains(safePlayerId)) return;
+
+            set_remoteJoinedUiShownByPlayerId.Add(safePlayerId);
+
+            string safeDisplayName = ResolveRemoteDisplayName(safePlayerId, displayName);
+            DedicatedRemotePlayerJoinedForUi?.Invoke(safePlayerId, safeDisplayName);
+
+            Log("Dedicated presence UI joined emitted | playerId=" + SafeForLog(safePlayerId) + " | name=" + SafeForLog(safeDisplayName) + " | reason=" + SafeForLog(reason));
         }
 
+        //* این تابع خروج واقعی ریموت را بعد از قطع شدن جریان وضعیت ددیکیتد به رابط کاربری اعلام می کند.
+        private void EmitDedicatedRemotePlayerLeftForUi(string playerId, string displayName, string reason)
+        {
+            if (!emitDedicatedPresenceUiEvents) return;
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            string safePlayerId = playerId.Trim();
+            if (IsLocalPlayer(safePlayerId)) return;
+
+            string safeDisplayName = ResolveRemoteDisplayName(safePlayerId, displayName);
+            DedicatedRemotePlayerLeftForUi?.Invoke(safePlayerId, safeDisplayName);
+
+            Log("Dedicated presence UI left emitted | playerId=" + SafeForLog(safePlayerId) + " | name=" + SafeForLog(safeDisplayName) + " | reason=" + SafeForLog(reason));
+        }
+
+        //* این تابع تعداد authoritative رجیستری Dedicated Server را برای UI کاربر مقابل ارسال می کند.
+        private void EmitDedicatedRoomOnlineCountForUi(int onlineCount, string reason)
+        {
+            if (onlineCount <= 0) return;
+
+            DedicatedRoomOnlineCountChangedForUi?.Invoke(onlineCount);
+            Log(
+                "Dedicated authoritative room users emitted | online=" +
+                onlineCount +
+                " | reason=" +
+                SafeForLog(reason)
+            );
+        }
+
+        //* این تابع خروج های ددیکیتد در انتظار تایید را بعد از قطع شدن جریان وضعیت همان پلیر نهایی می کند.
+        private bool ProcessPendingDedicatedLeftConfirmations()
+        {
+            if (!confirmDedicatedLeftByStateTimeout) return false;
+            if (dict_pendingDedicatedLeftTimeByPlayerId.Count <= 0) return false;
+
+            if (ShouldPreservePendingDedicatedLeftConfirmations())
+            {
+                RefreshPendingDedicatedLeftWindowsDuringRecovery();
+                PreserveRemoteVisibilityDuringConnectionRecovery("pending_dedicated_left_guard");
+                return false;
+            }
+
+            float silenceSeconds = Mathf.Max(0.5f, dedicatedLeftStateSilenceConfirmSeconds);
+            List<string> confirmedLeftPlayerIds = null;
+
+            foreach (KeyValuePair<string, float> pair in dict_pendingDedicatedLeftTimeByPlayerId)
+            {
+                string playerId = pair.Key;
+                float referenceTime = pair.Value;
+
+                if (dict_remoteLastSeenTimeByPlayerId.TryGetValue(playerId, out float lastSeenTime))
+                {
+                    referenceTime = Mathf.Max(referenceTime, lastSeenTime);
+                }
+
+                if (Time.unscaledTime - referenceTime <= silenceSeconds) continue;
+
+                if (confirmedLeftPlayerIds == null) confirmedLeftPlayerIds = new List<string>();
+                confirmedLeftPlayerIds.Add(playerId);
+            }
+
+            if (confirmedLeftPlayerIds == null) return false;
+
+            for (int i = 0; i < confirmedLeftPlayerIds.Count; i++)
+            {
+                string playerId = confirmedLeftPlayerIds[i];
+                string displayName = ResolveRemoteDisplayName(playerId, string.Empty);
+                string leftReason = ResolvePendingDedicatedLeftReason(playerId, "dedicated_presence_left_confirmed_by_state_silence");
+
+                RemoveRemotePlayerFromDedicatedView(playerId, leftReason);
+                EmitDedicatedRemotePlayerLeftForUi(playerId, displayName, leftReason);
+                SuppressRemoteRespawn(playerId, leftReason);
+                ClearPendingDedicatedLeft(playerId, leftReason);
+
+                Log("Dedicated pending left confirmed by state silence | playerId=" + SafeForLog(playerId) + " | reason=" + SafeForLog(leftReason));
+            }
+
+            return true;
+        }
+
+        //* این تابع بررسی می کند برای این پلیر خروج ددیکیتد در انتظار تایید وجود دارد یا نه.
+        private bool HasPendingDedicatedLeft(string playerId)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return false;
+            return dict_pendingDedicatedLeftTimeByPlayerId.ContainsKey(playerId.Trim());
+        }
+
+        //* این تابع با رسیدن وضعیت تازه همان پلیر، خروج موقت و تاییدنشده را لغو می کند.
+        private void CancelPendingDedicatedLeftAfterFreshState(string playerId, string reason)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            string safePlayerId = playerId.Trim();
+            if (!dict_pendingDedicatedLeftTimeByPlayerId.ContainsKey(safePlayerId)) return;
+
+            ClearPendingDedicatedLeft(safePlayerId, reason);
+            Log("Dedicated pending left cancelled by fresh state | playerId=" + SafeForLog(safePlayerId) + " | reason=" + SafeForLog(reason));
+        }
+
+        //* این تابع خروج ددیکیتد را تا زمان تایم اوت وضعیت همان پلیر در صف تایید نگه می دارد.
+        private void MarkDedicatedRemotePlayerLeftPending(string playerId, string reason)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            string safePlayerId = playerId.Trim();
+            if (IsLocalPlayer(safePlayerId)) return;
+
+            dict_pendingDedicatedLeftTimeByPlayerId[safePlayerId] = Time.unscaledTime;
+            dict_pendingDedicatedLeftReasonByPlayerId[safePlayerId] = string.IsNullOrWhiteSpace(reason) ? "dedicated_presence_left" : reason.Trim();
+        }
+
+        //* این تابع صف تایید خروج ددیکیتد را پاک می کند.
+        private void ClearPendingDedicatedLeft(string playerId, string reason)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            string safePlayerId = playerId.Trim();
+            bool removedTime = dict_pendingDedicatedLeftTimeByPlayerId.Remove(safePlayerId);
+            bool removedReason = dict_pendingDedicatedLeftReasonByPlayerId.Remove(safePlayerId);
+
+            if (removedTime || removedReason)
+            {
+                Log("Dedicated pending left cleared | playerId=" + SafeForLog(safePlayerId) + " | reason=" + SafeForLog(reason));
+            }
+        }
+
+        //* این تابع دلیل خروج در انتظار تایید را برای پیام نهایی برمی گرداند.
+        private string ResolvePendingDedicatedLeftReason(string playerId, string fallbackReason)
+        {
+            if (string.IsNullOrWhiteSpace(playerId)) return fallbackReason;
+
+            string safePlayerId = playerId.Trim();
+
+            if (dict_pendingDedicatedLeftReasonByPlayerId.TryGetValue(safePlayerId, out string reason) && !string.IsNullOrWhiteSpace(reason))
+            {
+                return reason.Trim();
+            }
+
+            return string.IsNullOrWhiteSpace(fallbackReason) ? "timeout" : fallbackReason.Trim();
+        }
         //* این تابع بررسی می کند خروج از روم ریل تایم به همین اتصال ددیکیتد مربوط است یا نه.
         private bool MatchesDedicatedRoomForRealtimeLeave(string roomId)
         {
@@ -1203,6 +2422,11 @@ namespace Network_A.DedicatedGameServer.Client
         {
             string realtimeUserName = ResolveRealtimeUserName();
             if (!string.IsNullOrWhiteSpace(realtimeUserName)) return realtimeUserName.Trim();
+            AuthUserDto authUser = GlobalAuthManager.Instance != null ? GlobalAuthManager.Instance.CurrentUser : null;
+            if (authUser != null && !string.IsNullOrWhiteSpace(authUser.emailOrUsername))
+            {
+                return authUser.emailOrUsername.Trim();
+            }
             if (wsClient != null && !string.IsNullOrWhiteSpace(wsClient.PlayerId)) return wsClient.PlayerId.Trim();
             if (wsClient != null && !string.IsNullOrWhiteSpace(wsClient.UserId)) return wsClient.UserId.Trim();
             return "You";
@@ -1243,6 +2467,44 @@ namespace Network_A.DedicatedGameServer.Client
             return string.IsNullOrWhiteSpace(value) ? "<empty>" : value.Trim();
         }
 
+
+        //* این تابع دیتای ارسال حرکت لوکال به گیم سرور را داخل لاگ تکست ریل تایم چاپ می کند.
+        private void LogLocalMovementSendToLogText(bool sent, Vector3 position, Quaternion rotation, Vector3 velocity)
+        {
+            if (!logLocalMovementSendToLogText) return;
+            if (!sent) return;
+
+            bool isMoving = velocity.sqrMagnitude > 0.0004f;
+            if (!isMoving) return;
+
+            if (Time.unscaledTime < nextLocalMovementSendLogTime) return;
+
+            nextLocalMovementSendLogTime = Time.unscaledTime + Mathf.Max(0.1f, localMovementSendLogIntervalSeconds);
+
+            string line =
+                "GAME_SERVER_MOVE_SENT | seq=" + localSequence +
+                " | pos=" + FormatVector3ForMovementLog(position) +
+                " | rotY=" + rotation.eulerAngles.y.ToString("F1") +
+                " | vel=" + FormatVector3ForMovementLog(velocity);
+
+            if (grpcStreamingRealtimeRoomController != null)
+            {
+                grpcStreamingRealtimeRoomController.AppendExternalLogTextLine("DedicatedMove", line);
+                return;
+            }
+
+            Debug.Log("[DedicatedRemotePlayerViewController] " + line);
+        }
+
+        //* این تابع وکتور حرکت را کوتاه و خوانا برای لاگ آماده می کند.
+        private string FormatVector3ForMovementLog(Vector3 value)
+        {
+            return "(" +
+                   value.x.ToString("F2") + ", " +
+                   value.y.ToString("F2") + ", " +
+                   value.z.ToString("F2") +
+                   ")";
+        }
         /*
         توضیح مکتوب فایل:
         این اسکریپت فاز DS-9 است و فقط روی کلاینت استفاده می شود.

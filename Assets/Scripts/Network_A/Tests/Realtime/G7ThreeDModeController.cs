@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
 using TMPro;
+using Network_A.Avatar;
 
 public class G7ThreeDModeController : MonoBehaviour
 {
@@ -62,6 +63,7 @@ public class G7ThreeDModeController : MonoBehaviour
     [SerializeField] private bool invokeThreeDModeExitedOnConfirmedExit = true;
 
     private bool isThreeDModeActive;
+    private bool hasLobbyEnterSpawnHandled;
     private GameObject localPlayerInstance;
     private Transform originalCameraParent;
     private Vector3 originalCameraPosition;
@@ -72,6 +74,7 @@ public class G7ThreeDModeController : MonoBehaviour
     private TMP_Text localPlayerNameText;
     private readonly Dictionary<string, GameObject> dict_RemotePlayersByUserId = new Dictionary<string, GameObject>();
     private readonly Dictionary<string, TMP_Text> dict_RemoteNameTextsByUserId = new Dictionary<string, TMP_Text>();
+    private readonly HashSet<string> set_TemporarilyInactiveRemoteUserIds = new HashSet<string>();
 
     public bool IsThreeDModeActive => isThreeDModeActive;
     public GameObject LocalPlayerInstance => localPlayerInstance;
@@ -100,7 +103,130 @@ public class G7ThreeDModeController : MonoBehaviour
     //* این تابع تکست های نام پلیرها را هر فریم به سمت دوربین می چرخاند تا خوانا بمانند.
     private void Update()
     {
+        UpdatePlayerNameTagPositions();
         RotateNameTextsToCamera();
+    }
+
+    //* Keeps name tags above the animated head instead of using a fixed height.
+    private void UpdatePlayerNameTagPositions()
+    {
+        if (!showPlayerNameTexts) return;
+        UpdatePlayerNameTagPosition(localPlayerInstance, localPlayerNameText);
+
+        foreach (KeyValuePair<string, GameObject> pair in dict_RemotePlayersByUserId)
+        {
+            if (pair.Value == null) continue;
+            dict_RemoteNameTextsByUserId.TryGetValue(pair.Key, out TMP_Text nameText);
+            if (nameText != null)
+                UpdatePlayerNameTagPosition(pair.Value, nameText);
+        }
+    }
+
+    private void UpdatePlayerNameTagPosition(GameObject playerObject, TMP_Text nameText)
+    {
+        if (playerObject == null || nameText == null) return;
+
+        Transform nameTransform = ResolveNameBillboardTransform(nameText);
+        if (nameTransform == null) return;
+
+        GameObject avatarModel = ResolveActiveAvatarModel(playerObject);
+        float headOffset = GetAvatarHeadOffset(avatarModel);
+        Vector3 headWorld;
+        if (TryGetAvatarHeadWorldPosition(avatarModel, out headWorld))
+        {
+            headWorld += Vector3.up * headOffset;
+        }
+        else
+        {
+            Renderer[] renderers = avatarModel != null
+                ? avatarModel.GetComponentsInChildren<Renderer>(true)
+                : playerObject.GetComponentsInChildren<Renderer>(true);
+
+            Bounds bounds = default;
+            bool found = false;
+            foreach (Renderer renderer in renderers)
+            {
+                if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
+                if (!found) { bounds = renderer.bounds; found = true; }
+                else bounds.Encapsulate(renderer.bounds);
+            }
+            headWorld = found
+                ? new Vector3(bounds.center.x, bounds.max.y, bounds.center.z) + Vector3.up * headOffset
+                : playerObject.transform.position + Vector3.up * 2.25f;
+        }
+
+        nameTransform.position = headWorld;
+        nameTransform.localScale = Vector3.one * Mathf.Max(0.001f, playerNameLocalScale);
+    }
+
+    private static GameObject ResolveActiveAvatarModel(GameObject playerObject)
+    {
+        if (playerObject == null) return null;
+
+        foreach (Transform child in playerObject.GetComponentsInChildren<Transform>(true))
+        {
+            if (!child.gameObject.activeInHierarchy ||
+                !child.name.StartsWith("Avatar_", StringComparison.Ordinal))
+                continue;
+
+            foreach (Renderer renderer in child.GetComponentsInChildren<Renderer>(true))
+            {
+                if (renderer != null && renderer.enabled && renderer.gameObject.activeInHierarchy)
+                    return child.gameObject;
+            }
+        }
+        return null;
+    }
+
+    private static float GetAvatarHeadOffset(GameObject avatarModel)
+    {
+        if (avatarModel == null) return 0.08f;
+        Bounds bounds = default;
+        bool found = false;
+        foreach (Renderer renderer in avatarModel.GetComponentsInChildren<Renderer>(true))
+        {
+            if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
+            if (!found) { bounds = renderer.bounds; found = true; }
+            else bounds.Encapsulate(renderer.bounds);
+        }
+        return found ? Mathf.Clamp(bounds.size.y * 0.025f, 0.04f, 0.1f) : 0.08f;
+    }
+
+    private static bool TryGetAvatarHeadWorldPosition(GameObject avatarModel, out Vector3 worldPosition)
+    {
+        worldPosition = Vector3.zero;
+        if (avatarModel == null) return false;
+
+        Animator animator = avatarModel.GetComponent<Animator>();
+        if (animator == null) animator = avatarModel.GetComponentInChildren<Animator>(true);
+        if (animator != null &&
+            animator.avatar != null &&
+            animator.avatar.isValid &&
+            animator.avatar.isHuman)
+        {
+            Transform head = animator.GetBoneTransform(HumanBodyBones.Head);
+            if (head != null)
+            {
+                worldPosition = head.position;
+                return true;
+            }
+        }
+
+        foreach (Transform transform in avatarModel.GetComponentsInChildren<Transform>(true))
+        {
+            if (transform.name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                worldPosition = transform.position;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    //* این تابع در پایان هر فریم قفل غیرفعال بودن موقت پلیرهای ریموت را اعمال می کند.
+    private void LateUpdate()
+    {
+        EnforceTemporarilyInactiveRemotePlayers();
     }
 
     //* این تابع دکمه سه بعدی را به مسیر ورود سه بعدی وصل می کند.
@@ -114,7 +240,16 @@ public class G7ThreeDModeController : MonoBehaviour
     {
         if (button3D != null) button3D.onClick.RemoveListener(EnterThreeDMode);
     }
+    //* این تابع حالت سه بعدی را برای ریکانکت فعال می کند، بدون اینکه موقعیت پلیر موجود ریست شود.
+    public void EnterThreeDModePreservingLocalPlayer()
+    {
+        SetThreeDMode(true);
+        SpawnOrResetLocalPlayer(false);
+        ApplyCursorState();
+        OnThreeDModeEntered?.Invoke();
 
+        Debug.Log("[G7-3D] 3D mode entered | preserveLocalPlayerTransform=True");
+    }
     //* این تابع حالت سه بعدی را فعال می کند، منوها را مخفی می کند و پلیر لوکال را می سازد.
     public void EnterThreeDMode()
     {
@@ -136,9 +271,67 @@ public class G7ThreeDModeController : MonoBehaviour
     }
 
     //* این تابع مطمئن می شود پلیر لوکال برای ارسال وضعیت شبکه ساخته شده است.
+    //* این تابع فقط وجود پلیر لوکال را تضمین می کند و پلیر موجود را به نقطه اسپاون برنمی گرداند.
     public void EnsureLocalPlayerSpawned()
     {
-        SpawnOrResetLocalPlayer();
+        SpawnOrResetLocalPlayer(false);
+    }
+
+    //* این تابع فقط یک بار هنگام ورود به صحنه لابی، در صورت نیاز حالت سه بعدی را فعال و پلیر لوکال را تضمین می کند.
+    public void EnsureLobbyLocalPlayerOnEnterOnce()
+    {
+        if (hasLobbyEnterSpawnHandled) return;
+        hasLobbyEnterSpawnHandled = true;
+
+        if (!isThreeDModeActive)
+        {
+            Debug.Log("G7-3D lobby enter spawn trigger | isThreeDModeActive=False | calling=EnterThreeDMode");
+            EnterThreeDMode();
+            return;
+        }
+
+        if (localPlayerInstance == null)
+        {
+            Debug.Log("G7-3D lobby enter spawn trigger | isThreeDModeActive=True | localPlayerMissing=True | calling=EnsureLocalPlayerSpawned");
+            EnsureLocalPlayerSpawned();
+        }
+    }
+
+    //* این تابع وضعیت معتبر دریافتی از گیم سرور را روی پلیر لوکال اعمال می کند.
+    public bool ApplyLocalPlayerAuthoritativeTransform(
+        Vector3 position,
+        Quaternion rotation)
+    {
+        EnsureLocalPlayerSpawned();
+
+        if (localPlayerInstance == null)
+        {
+            Debug.LogError(
+                "[G7-3D] Authoritative local player transform apply failed. Local player is missing."
+            );
+
+            return false;
+        }
+
+        ResetCharacterControllerPosition(
+            localPlayerInstance,
+            position,
+            rotation
+        );
+
+        localPlayerInstance.SetActive(true);
+        SetLocalPlayerControl(localPlayerInstance, true);
+        EnsureLocalPlayerNameText();
+        AttachThirdPersonCameraToLocalPlayer();
+
+        Debug.Log(
+            "[G7-3D] Authoritative local player transform applied | position=" +
+            localPlayerInstance.transform.position +
+            " | rotationY=" +
+            localPlayerInstance.transform.rotation.eulerAngles.y.ToString("F1")
+        );
+
+        return true;
     }
 
     //* این تابع نام پلیر لوکال را یک بار از سیستم لاگین می گیرد و روی تکست بالای سر پلیر اعمال می کند.
@@ -176,7 +369,7 @@ public class G7ThreeDModeController : MonoBehaviour
         Debug.Log("[G7-3D] Runtime world cleaned after confirmed exit | reason=" + safeReason);
     }
 
-    //* این تابع وضعیت فعال بودن ریشه های UI و دنیای سه بعدی را اعمال می کند.
+    //* این تابع وضعیت فعال بودن ریشه های یو ای و دنیای سه بعدی را اعمال می کند.
     private void SetThreeDMode(bool active)
     {
         isThreeDModeActive = active;
@@ -203,12 +396,16 @@ public class G7ThreeDModeController : MonoBehaviour
         }
     }
 
-    //* این تابع پلیر لوکال را یک بار می سازد یا در زمان ورود دوباره به نقطه اسپاون برمی گرداند.
-    private void SpawnOrResetLocalPlayer()
+    //* این تابع پلیر لوکال را می سازد و فقط در مسیرهای مجاز، پلیر موجود را به نقطه اسپاون برمی گرداند.
+    private void SpawnOrResetLocalPlayer(bool allowResetExistingPlayer = true)
     {
         if (localPlayerPrefab == null)
         {
-            Debug.LogError("[G7-3D] Local player prefab is missing");
+            Debug.LogError(
+                "[G7-3D] Local player prefab is missing on '" + gameObject.scene.name +
+                "'. Assign Assets/Prefab/Grpc_Prefab/SkinAvatar_Net/SkinAvatar_Net_Player.prefab " +
+                "to G7ThreeDModeController.localPlayerPrefab (the prefab carries MetaAvatarApplier, " +
+                "so the selected avatar is applied to the spawned body).");
             return;
         }
 
@@ -220,27 +417,108 @@ public class G7ThreeDModeController : MonoBehaviour
 
         if (localPlayerInstance == null)
         {
-            Transform parent = playersRoot != null ? playersRoot : world3DRoot != null ? world3DRoot.transform : null;
-            localPlayerInstance = Instantiate(localPlayerPrefab, localPlayerSpawnPoint.position, localPlayerSpawnPoint.rotation, parent);
+            Transform dedicatedPlayersRoot = ResolveOrCreateDedicatedPlayersRoot();
+            Transform parent = dedicatedPlayersRoot != null
+                ? dedicatedPlayersRoot
+                : playersRoot != null
+                    ? playersRoot
+                    : world3DRoot != null
+                        ? world3DRoot.transform
+                        : null;
+
+            localPlayerInstance = Instantiate(
+                localPlayerPrefab,
+                localPlayerSpawnPoint.position,
+                localPlayerSpawnPoint.rotation,
+                parent
+            );
+
             localPlayerInstance.name = "Local_Player_Cylinder";
+            EnsureAvatarPipelineComponents(localPlayerInstance);
             SetLocalPlayerControl(localPlayerInstance, true);
             EnsureLocalPlayerNameText();
             AttachThirdPersonCameraToLocalPlayer();
+
+            Debug.Log(
+                "G7-3D spawn called | prefab=" +
+                (localPlayerPrefab != null ? localPlayerPrefab.name : "<null>") +
+                " | spawnPoint=" +
+                (localPlayerSpawnPoint != null ? localPlayerSpawnPoint.name : "<null>") +
+                " | created=" +
+                localPlayerInstance.name +
+                " | parent=" +
+                (parent != null ? parent.name : "<null>") +
+                " | position=" +
+                localPlayerInstance.transform.position
+            );
+
             return;
         }
 
-        if (!resetLocalPlayerOnEnter)
+        bool shouldResetExistingPlayer =
+            allowResetExistingPlayer &&
+            resetLocalPlayerOnEnter;
+
+        if (shouldResetExistingPlayer)
         {
-            localPlayerInstance.SetActive(true);
-            EnsureLocalPlayerNameText();
-            AttachThirdPersonCameraToLocalPlayer();
-            return;
+            ResetCharacterControllerPosition(
+                localPlayerInstance,
+                localPlayerSpawnPoint.position,
+                localPlayerSpawnPoint.rotation
+            );
+
+            Debug.Log(
+                "[G7-3D] Existing local player reset to spawn | position=" +
+                localPlayerInstance.transform.position
+            );
+        }
+        else
+        {
+            Debug.Log(
+                "[G7-3D] Existing local player transform preserved | position=" +
+                localPlayerInstance.transform.position
+            );
         }
 
-        ResetCharacterControllerPosition(localPlayerInstance, localPlayerSpawnPoint.position, localPlayerSpawnPoint.rotation);
+        Transform existingDedicatedParent = ResolveOrCreateDedicatedPlayersRoot();
+        if (existingDedicatedParent != null &&
+            localPlayerInstance.transform.parent != existingDedicatedParent)
+        {
+            localPlayerInstance.transform.SetParent(existingDedicatedParent, true);
+        }
+
         localPlayerInstance.SetActive(true);
+        SetLocalPlayerControl(localPlayerInstance, true);
         EnsureLocalPlayerNameText();
         AttachThirdPersonCameraToLocalPlayer();
+    }
+
+    private Transform ResolveOrCreateDedicatedPlayersRoot()
+    {
+        GameObject root = GameObject.Find("Dedicated_Players_Root");
+        if (root == null)
+        {
+            Transform[] allTransforms = UnityEngine.Object.FindObjectsByType<Transform>(
+                FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < allTransforms.Length; i++)
+            {
+                if (allTransforms[i] != null && allTransforms[i].name == "Dedicated_Players_Root")
+                {
+                    root = allTransforms[i].gameObject;
+                    break;
+                }
+            }
+        }
+        if (root != null) return root.transform;
+
+        if (playersRoot != null && playersRoot.name == "Dedicated_Players_Root")
+            return playersRoot;
+
+        root = new GameObject("Dedicated_Players_Root");
+        if (world3DRoot != null)
+            root.transform.SetParent(world3DRoot.transform, false);
+        playersRoot = root.transform;
+        return root.transform;
     }
 
     //* این تابع دوربین سوم شخص را از اینسپکتور یا مین کمرا پیدا می کند.
@@ -334,15 +612,31 @@ public class G7ThreeDModeController : MonoBehaviour
         return localPlayerInstance != null ? localPlayerInstance.transform : null;
     }
 
+    //* این تابع کلون ریموت را فقط از روی شناسه کاربر از مپ معتبر برمی گرداند.
+    public bool TryGetRemotePlayerObject(string userId, out GameObject remotePlayer)
+    {
+        remotePlayer = null;
+        if (string.IsNullOrWhiteSpace(userId)) return false;
+        if (!dict_RemotePlayersByUserId.TryGetValue(userId.Trim(), out GameObject mappedPlayer) || mappedPlayer == null) return false;
+        remotePlayer = mappedPlayer;
+        return true;
+    }
+
     //* این تابع یک کلون ریموت را می سازد یا وضعیت هدف آن را برای حرکت نرم آپدیت می کند.
+    //* اگر پلیر به علت قطع جریان استیت موقتاً غیرفعال باشد، آپدیت قدیمی اجازه فعال کردن دوباره آن را ندارد.
     public void SpawnOrUpdateRemotePlayer(string userId, string userName, Vector3 position, Quaternion rotation)
     {
         if (string.IsNullOrWhiteSpace(userId)) return;
 
-        if (dict_RemotePlayersByUserId.TryGetValue(userId, out GameObject existingPlayer) && existingPlayer != null)
+        string safeUserId = userId.Trim();
+        bool shouldBeActive =
+            isThreeDModeActive &&
+            !set_TemporarilyInactiveRemoteUserIds.Contains(safeUserId);
+
+        if (dict_RemotePlayersByUserId.TryGetValue(safeUserId, out GameObject existingPlayer) && existingPlayer != null)
         {
-            existingPlayer.SetActive(isThreeDModeActive);
-            ApplyRemotePlayerNameIfBetter(existingPlayer, userId, userName);
+            existingPlayer.SetActive(shouldBeActive);
+            ApplyRemotePlayerNameIfBetter(existingPlayer, safeUserId, userName);
             ApplyRemotePlayerTarget(existingPlayer, position, rotation, false);
             return;
         }
@@ -356,16 +650,34 @@ public class G7ThreeDModeController : MonoBehaviour
 
         Transform parent = playersRoot != null ? playersRoot : world3DRoot != null ? world3DRoot.transform : null;
         GameObject remotePlayer = Instantiate(prefab, position, rotation, parent);
-        string safeUserName = BuildSafePlayerName(userName, userId);
+        string safeUserName = BuildSafePlayerName(userName, safeUserId);
         remotePlayer.name = "Remote_Player_" + SanitizeObjectName(safeUserName);
-        remotePlayer.SetActive(isThreeDModeActive);
+        remotePlayer.SetActive(shouldBeActive);
         SetLocalPlayerControl(remotePlayer, false);
         TMP_Text nameText = EnsurePlayerNameText(remotePlayer, safeUserName, false);
         ApplyRemotePlayerTarget(remotePlayer, position, rotation, true);
 
-        dict_RemotePlayersByUserId[userId] = remotePlayer;
-        dict_RemoteNameTextsByUserId[userId] = nameText;
-        Debug.Log($"[G7-3D] Remote player spawned | userId={userId} | userName={userName}");
+        dict_RemotePlayersByUserId[safeUserId] = remotePlayer;
+        dict_RemoteNameTextsByUserId[safeUserId] = nameText;
+        EnsureAvatarPipelineComponents(remotePlayer);
+        Debug.Log($"[G7-3D] Remote player spawned | userId={safeUserId} | userName={userName}");
+    }
+
+    //* این تابع آبجکت های پایه آواتار (MetaAvatarApplier / MetaAvatarNetSync) را برای یک پلیر اضافه می کند
+    // در صورت نداشت. این اجزا برای اعمال آواتار و همگام‌سازی انتخاب‌ها ضروری هستند.
+    static void EnsureAvatarPipelineComponents(GameObject player)
+    {
+        if (player == null) return;
+
+        if (player.GetComponent<MetaAvatarApplier>() == null)
+        {
+            player.AddComponent<MetaAvatarApplier>();
+        }
+
+        if (player.GetComponent<MetaAvatarNetSync>() == null)
+        {
+            player.AddComponent<MetaAvatarNetSync>();
+        }
     }
 
     //* این تابع روی کلون ریموت، اسکریپت حرکت نرم را پیدا یا اضافه می کند و هدف جدید را تنظیم می کند.
@@ -384,13 +696,17 @@ public class G7ThreeDModeController : MonoBehaviour
     public void RemoveRemotePlayer(string userId)
     {
         if (string.IsNullOrWhiteSpace(userId)) return;
-        if (!dict_RemotePlayersByUserId.TryGetValue(userId, out GameObject remotePlayer)) return;
 
-        dict_RemotePlayersByUserId.Remove(userId);
-        dict_RemoteNameTextsByUserId.Remove(userId);
+        string safeUserId = userId.Trim();
+        set_TemporarilyInactiveRemoteUserIds.Remove(safeUserId);
+
+        if (!dict_RemotePlayersByUserId.TryGetValue(safeUserId, out GameObject remotePlayer)) return;
+
+        dict_RemotePlayersByUserId.Remove(safeUserId);
+        dict_RemoteNameTextsByUserId.Remove(safeUserId);
         if (remotePlayer != null) Destroy(remotePlayer);
 
-        Debug.Log($"[G7-3D] Remote player removed | userId={userId}");
+        Debug.Log($"[G7-3D] Remote player removed | userId={safeUserId}");
     }
 
     //* این تابع همه کلون های ریموت را هنگام خروج از روم یا دیسکانکت پاک می کند.
@@ -403,14 +719,79 @@ public class G7ThreeDModeController : MonoBehaviour
 
         dict_RemotePlayersByUserId.Clear();
         dict_RemoteNameTextsByUserId.Clear();
+        set_TemporarilyInactiveRemoteUserIds.Clear();
     }
 
     //* این تابع همه کلون های ریموت را با وضعیت حالت سه بعدی روشن یا خاموش می کند.
+    //* این تابع کلون یک پلیر ریموت را بدون حذف آبجکت و دیتای آن موقتاً فعال یا غیرفعال می کند.
+    public bool SetRemotePlayerActive(string userId, bool active)
+    {
+        if (string.IsNullOrWhiteSpace(userId)) return false;
+
+        string safeUserId = userId.Trim();
+        if (!dict_RemotePlayersByUserId.TryGetValue(safeUserId, out GameObject remotePlayer) || remotePlayer == null)
+        {
+            return false;
+        }
+
+        if (active)
+        {
+            set_TemporarilyInactiveRemoteUserIds.Remove(safeUserId);
+        }
+        else
+        {
+            set_TemporarilyInactiveRemoteUserIds.Add(safeUserId);
+        }
+
+        bool targetActive = active && isThreeDModeActive;
+        if (remotePlayer.activeSelf == targetActive) return false;
+
+        remotePlayer.SetActive(targetActive);
+
+        Debug.Log(
+            "[G7-3D] Remote player active state changed | userId=" +
+            safeUserId +
+            " | active=" +
+            targetActive
+        );
+
+        return true;
+    }
+
+    //* این تابع اجازه نمی دهد هیچ مسیر قدیمی یا موازی پلیر موقتاً غیرفعال را دوباره روشن کند.
+    private void EnforceTemporarilyInactiveRemotePlayers()
+    {
+        if (set_TemporarilyInactiveRemoteUserIds.Count <= 0) return;
+
+        foreach (string userId in set_TemporarilyInactiveRemoteUserIds)
+        {
+            if (string.IsNullOrWhiteSpace(userId)) continue;
+
+            if (!dict_RemotePlayersByUserId.TryGetValue(userId, out GameObject remotePlayer) ||
+                remotePlayer == null)
+            {
+                continue;
+            }
+
+            if (remotePlayer.activeSelf)
+            {
+                remotePlayer.SetActive(false);
+            }
+        }
+    }
+
+    //* این تابع همه کلون های ریموت را با وضعیت حالت سه بعدی و غیرفعال سازی موقت همسان می کند.
     private void SetRemotePlayersActive(bool active)
     {
         foreach (KeyValuePair<string, GameObject> pair in dict_RemotePlayersByUserId)
         {
-            if (pair.Value != null) pair.Value.SetActive(active);
+            if (pair.Value == null) continue;
+
+            bool shouldBeActive =
+                active &&
+                !set_TemporarilyInactiveRemoteUserIds.Contains(pair.Key);
+
+            pair.Value.SetActive(shouldBeActive);
         }
     }
 
@@ -424,7 +805,7 @@ public class G7ThreeDModeController : MonoBehaviour
         localPlayerNameText = EnsurePlayerNameText(localPlayerInstance, safeName, true);
     }
 
-    //* این تابع برای هر پلیر یک TextMeshPro سه بعدی بالای سر می سازد یا نمونه موجود را تنظیم می کند.
+    //* این تابع برای هر پلیر یک تکست مش پرو سه بعدی بالای سر می سازد یا نمونه موجود را تنظیم می کند.
     private TMP_Text EnsurePlayerNameText(GameObject playerObject, string displayName, bool isLocalPlayer)
     {
         if (!showPlayerNameTexts || playerObject == null) return null;
@@ -456,8 +837,37 @@ public class G7ThreeDModeController : MonoBehaviour
         nameText.overflowMode = TextOverflowModes.Overflow;
         nameText.color = isLocalPlayer ? localPlayerNameColor : remotePlayerNameColor;
         if (nameText.rectTransform != null) nameText.rectTransform.sizeDelta = playerNameRectSize;
+        ApplyNameTextDirection(nameText, safeName);
 
         return nameText;
+    }
+
+    //* این ت-function جهت متن نام را تنظیم می کند: email/Latin LTR (بدون آینه‌کردن) و فقط
+    // برای متن فارسی/عربی/Hebrew shaping RTL.
+    static void ApplyNameTextDirection(TMP_Text nameText, string displayName)
+    {
+        bool rtl = IsRtlText(displayName);
+        if (nameText != null)
+        {
+            nameText.isRightToLeftText = rtl;
+        }
+    }
+
+    static bool IsRtlText(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (char c in text)
+        {
+            if ((c >= '\u060E' && c <= '\u06FF') ||
+                (c >= '\u0750' && c <= '\u077F') ||
+                (c >= '\u08A0' && c <= '\u08FF') ||
+                (c >= '\uFB50' && c <= '\uFDFF') ||
+                (c >= '\uFE70' && c <= '\uFEFF'))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     //* این تابع آبجکت تکست آماده اینسپکتور را زیر پلیر کپی می کند و اگر وصل نشده باشد یک تکست ساده می سازد.
@@ -503,6 +913,7 @@ public class G7ThreeDModeController : MonoBehaviour
         if (!shouldApplyName) return;
 
         nameText.text = safeName;
+        ApplyNameTextDirection(nameText, safeName);
         remotePlayer.name = "Remote_Player_" + SanitizeObjectName(safeName);
     }
 

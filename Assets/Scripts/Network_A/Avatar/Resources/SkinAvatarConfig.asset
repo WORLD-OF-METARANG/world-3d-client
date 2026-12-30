@@ -1,0 +1,24 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2bae092e520419244ae1ae63b3171fbd, type: 3}
+  m_Name: SkinAvatarConfig
+  m_EditorClassIdentifier: Assembly-CSharp::Network_A.Avatar.SkinAvatarConfig
+  baseUrl: https://dev-world-3d.metarang.com/model3d-api/
+  typeId: skin_avatar_1
+  categorySlug: 
+  catalogPageSize: 100
+  catalogMaxPages: 5
+  thumbnailTimeoutSeconds: 20
+  cacheFolderName: SkinAvatarCache
+  requestTimeoutSeconds: 30
+  downloadTimeoutSeconds: 300
+  allowLocalOnlyApply: 0

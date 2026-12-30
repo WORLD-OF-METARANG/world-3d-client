@@ -1,0 +1,112 @@
+const cacheName = "MetaRGB-Meta_Linked_World-0.1.0";
+const contentToCache = [
+    "Build/build.loader.js",
+    "Build/build.framework.js.unityweb",
+    "Build/build.data.unityweb",
+    "Build/build.wasm.unityweb",
+    "TemplateData/style.css"
+];
+
+const STORAGE_PATH_PREFIX = "/model3d-storage/";
+const APP_SHELL_PATHS = ["/", "/index.html", "/manifest.webmanifest"];
+const APP_SHELL_PREFIXES = ["/Build/", "/TemplateData/"];
+
+function getScopePath() {
+    try {
+        if (self.registration && self.registration.scope) {
+            const pathname = new URL(self.registration.scope).pathname;
+            return pathname.endsWith("/") ? pathname : pathname + "/";
+        }
+    } catch (err) {
+        // fall through to root scope
+    }
+    return "/";
+}
+
+const scopePath = getScopePath();
+
+function isAppShellPath(pathname) {
+    if (!pathname.startsWith(scopePath)) return false;
+    const relativePath = "/" + pathname.slice(scopePath.length);
+    if (APP_SHELL_PATHS.indexOf(relativePath) !== -1) return true;
+    for (let i = 0; i < APP_SHELL_PREFIXES.length; i++) {
+        if (relativePath.startsWith(APP_SHELL_PREFIXES[i])) return true;
+    }
+    return false;
+}
+
+function isCacheableSameOriginPath(pathname) {
+    // Model3D storage is served same-origin through the Metarang reverse proxy; cache it.
+    if (pathname.startsWith(STORAGE_PATH_PREFIX)) return true;
+    // Preserve the existing app-shell/static caching behavior.
+    return isAppShellPath(pathname);
+}
+
+self.addEventListener('install', function (e) {
+    console.log('[Service Worker] Install');
+    e.waitUntil((async function () {
+        try {
+            const cache = await caches.open(cacheName);
+            console.log('[Service Worker] Caching all: app shell and content');
+            await cache.addAll(contentToCache);
+        } catch (err) {
+            // A failed precache must never block the Service Worker from installing.
+            console.warn('[Service Worker] Precache failed; continuing without full precache:', err);
+        }
+    })());
+});
+
+self.addEventListener('fetch', function (e) {
+    // Never intercept or cache non-GET requests (POST/PUT/PATCH/DELETE/HEAD/...).
+    if (!e.request || e.request.method !== 'GET') return;
+
+    let url;
+    try {
+        url = new URL(e.request.url);
+    } catch (err) {
+        return;
+    }
+
+    // Cache API only supports http(s); skip chrome-extension:, blob:, data:, etc.
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+    // Leave cross-origin requests to the browser so standard CORS rules always apply.
+    if (url.origin !== self.location.origin) return;
+
+    // API and other dynamic same-origin endpoints stay network-only (no stale API cache).
+    if (!isCacheableSameOriginPath(url.pathname)) return;
+
+    // Byte-range requests produce partial responses that Cache.put must reject.
+    if (e.request.headers && typeof e.request.headers.has === 'function' &&
+        e.request.headers.has('range')) return;
+
+    e.respondWith((async function () {
+        let cache = null;
+        try {
+            cache = await caches.open(cacheName);
+            const cached = await cache.match(e.request);
+            if (cached) return cached;
+        } catch (err) {
+            console.warn('[Service Worker] Cache lookup failed:', e.request.url, err);
+        }
+
+        let response;
+        try {
+            response = await fetch(e.request);
+        } catch (err) {
+            console.warn('[Service Worker] Network request failed:', e.request.url, err);
+            return Response.error();
+        }
+
+        // Cache only complete, successful, non-opaque responses.
+        if (cache && response && response.status === 200 &&
+            response.type !== 'opaque' && response.type !== 'error') {
+            try {
+                await cache.put(e.request, response.clone());
+            } catch (err) {
+                console.warn('[Service Worker] Cache put failed:', e.request.url, err);
+            }
+        }
+        return response;
+    })());
+});

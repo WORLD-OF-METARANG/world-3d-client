@@ -1,5 +1,4 @@
 using Mirror;
-using Mirror.Examples.Common;
 using System;
 using Unity.Cinemachine;
 using UnityEngine;

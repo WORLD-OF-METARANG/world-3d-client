@@ -22,6 +22,21 @@ namespace Network_A.GameIntegration.Movement
                 + "}";
         }
 
+        public static string Build(string roomId, string playerId, Vector3 position, Quaternion rotation, Vector3 velocity, long sequence, string avatarId, string avatarRev)
+        {
+            return "{"
+                + "\"roomId\":\"" + Escape(roomId) + "\","
+                + "\"playerId\":\"" + Escape(playerId) + "\","
+                + "\"sequence\":" + sequence + ","
+                + "\"sentAtMs\":" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ","
+                + "\"position\":{\"x\":" + FormatFloat(position.x) + ",\"y\":" + FormatFloat(position.y) + ",\"z\":" + FormatFloat(position.z) + "},"
+                + "\"rotation\":{\"x\":" + FormatFloat(rotation.x) + ",\"y\":" + FormatFloat(rotation.y) + ",\"z\":" + FormatFloat(rotation.z) + ",\"w\":" + FormatFloat(rotation.w) + "},"
+                + "\"velocity\":{\"x\":" + FormatFloat(velocity.x) + ",\"y\":" + FormatFloat(velocity.y) + ",\"z\":" + FormatFloat(velocity.z) + "},"
+                + "\"avatarId\":\"" + Escape(avatarId) + "\","
+                + "\"avatarRev\":\"" + Escape(avatarRev) + "\""
+                + "}";
+        }
+
         //* پِیلود دریافتی از سرور را به مدل حرکت قابل استفاده در گیم‌پلی تبدیل می‌کند.
         public static bool TryParse(string json, out RealtimeMovementSnapshot snapshot)
         {
@@ -31,17 +46,40 @@ namespace Network_A.GameIntegration.Movement
             snapshot.roomId = ReadString(json, "roomId", string.Empty);
             snapshot.playerId = ReadString(json, "playerId", string.Empty);
             if (string.IsNullOrWhiteSpace(snapshot.playerId)) snapshot.playerId = ReadString(json, "userId", string.Empty);
-            if (string.IsNullOrWhiteSpace(snapshot.playerId)) snapshot.playerId = ReadString(json, "avatarId", string.Empty);
 
             string positionJson = ReadRawValue(json, "position", "{}");
             string rotationJson = ReadRawValue(json, "rotation", "{}");
             string velocityJson = ReadRawValue(json, "velocity", "{}");
 
+            // Nested (client Build) values are read first; flat fields (dedicated
+            // server broadcast, SERVER_Issue23_Avatar.md) override them when present.
             snapshot.position = new Vector3(ReadFloat(positionJson, "x", 0f), ReadFloat(positionJson, "y", 0f), ReadFloat(positionJson, "z", 0f));
             snapshot.rotation = new Quaternion(ReadFloat(rotationJson, "x", 0f), ReadFloat(rotationJson, "y", 0f), ReadFloat(rotationJson, "z", 0f), ReadFloat(rotationJson, "w", 1f));
             snapshot.velocity = new Vector3(ReadFloat(velocityJson, "x", 0f), ReadFloat(velocityJson, "y", 0f), ReadFloat(velocityJson, "z", 0f));
+
+            if (FindValueStart(json, "px") >= 0) snapshot.position.x = ReadFloat(json, "px", snapshot.position.x);
+            if (FindValueStart(json, "py") >= 0) snapshot.position.y = ReadFloat(json, "py", snapshot.position.y);
+            if (FindValueStart(json, "pz") >= 0) snapshot.position.z = ReadFloat(json, "pz", snapshot.position.z);
+
+            if (FindValueStart(json, "rx") >= 0) snapshot.rotation.x = ReadFloat(json, "rx", snapshot.rotation.x);
+            if (FindValueStart(json, "ry") >= 0) snapshot.rotation.y = ReadFloat(json, "ry", snapshot.rotation.y);
+            if (FindValueStart(json, "rz") >= 0) snapshot.rotation.z = ReadFloat(json, "rz", snapshot.rotation.z);
+            if (FindValueStart(json, "rw") >= 0) snapshot.rotation.w = ReadFloat(json, "rw", snapshot.rotation.w);
+
+            if (FindValueStart(json, "vx") >= 0) snapshot.velocity.x = ReadFloat(json, "vx", snapshot.velocity.x);
+            if (FindValueStart(json, "vy") >= 0) snapshot.velocity.y = ReadFloat(json, "vy", snapshot.velocity.y);
+            if (FindValueStart(json, "vz") >= 0) snapshot.velocity.z = ReadFloat(json, "vz", snapshot.velocity.z);
+
+            // avatarId is preferred; the documented dedicated-server alias
+            // "avatarCode" is accepted when avatarId is absent/empty.
+            snapshot.avatarId = ReadString(json, "avatarId", string.Empty);
+            if (string.IsNullOrWhiteSpace(snapshot.avatarId))
+                snapshot.avatarId = ReadString(json, "avatarCode", string.Empty);
+            snapshot.avatarRev = ReadString(json, "avatarRev", string.Empty);
+
             snapshot.sequence = ReadLong(json, "sequence", 0L);
             snapshot.sentAtMs = ReadLong(json, "sentAtMs", 0L);
+            if (snapshot.sentAtMs <= 0L) snapshot.sentAtMs = ReadLong(json, "clientTimestampUnixMs", 0L);
             snapshot.receivedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             return snapshot.IsValid();

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using Network_A.Avatar;
+using Network_A.GameIntegration.Movement;
 using Network_A.Realtime.Protocol;
 using UnityEngine;
 
@@ -27,6 +29,10 @@ namespace Network_A.DedicatedGameServer.Client
 
         private readonly HashSet<string> set_leftNotifiedPlayerIds = new HashSet<string>();
         private readonly Dictionary<string, long> dict_lastSequenceByPlayerId = new Dictionary<string, long>();
+        private readonly Dictionary<string, DedicatedRemotePlayerVisibilityEvent> dict_hiddenVisibilityByPlayerId =
+            new Dictionary<string, DedicatedRemotePlayerVisibilityEvent>();
+        private readonly Dictionary<string, DedicatedRemotePlayerConnectionEvent> dict_disconnectedByPlayerId =
+            new Dictionary<string, DedicatedRemotePlayerConnectionEvent>();
 
         private bool wsEventsBound;
         private DedicatedGameServerWsClient boundWsClient;
@@ -39,6 +45,8 @@ namespace Network_A.DedicatedGameServer.Client
         public event Action<DedicatedRemotePlayerState> RemotePlayerStateReceived;
         public event Action<DedicatedRemotePresenceEvent> RemotePlayerJoined;
         public event Action<DedicatedRemotePresenceEvent> RemotePlayerLeft;
+        public event Action<DedicatedRemotePlayerVisibilityEvent> RemotePlayerVisibilityChanged;
+        public event Action<DedicatedRemotePlayerConnectionEvent> RemotePlayerConnectionChanged;
         public event Action<DedicatedPlayerStateAcceptedEvent> PlayerStateAccepted;
 
         private void Awake()
@@ -121,6 +129,18 @@ namespace Network_A.DedicatedGameServer.Client
                 : null;
         }
 
+        //* این تابع اسنپ شات پلیرهایی را که سرور hidden اعلام کرده برمی گرداند.
+        public List<DedicatedRemotePlayerVisibilityEvent> CreateVisibilitySnapshot()
+        {
+            return new List<DedicatedRemotePlayerVisibilityEvent>(
+                dict_hiddenVisibilityByPlayerId.Values);
+        }
+
+        public List<DedicatedRemotePlayerConnectionEvent> CreateDisconnectedSnapshot()
+        {
+            return new List<DedicatedRemotePlayerConnectionEvent>(dict_disconnectedByPlayerId.Values);
+        }
+
         private void HandleRawMessageReceived(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return;
@@ -146,6 +166,18 @@ namespace Network_A.DedicatedGameServer.Client
                 return;
             }
 
+            if (messageType == "player_visibility")
+            {
+                HandlePlayerVisibility(raw);
+                return;
+            }
+
+            if (messageType == "player_connection_state")
+            {
+                HandlePlayerConnectionState(raw);
+                return;
+            }
+
             if (messageType == RealtimeMessageTypes.PlayerStateAccepted || messageType == "player_state_accepted")
             {
                 HandlePlayerStateAccepted(raw);
@@ -159,7 +191,7 @@ namespace Network_A.DedicatedGameServer.Client
 
             try
             {
-                state = JsonUtility.FromJson<DedicatedRemotePlayerState>(payloadJson);
+                state = ParseRemotePlayerState(payloadJson);
             }
             catch (Exception ex)
             {
@@ -192,17 +224,187 @@ namespace Network_A.DedicatedGameServer.Client
             }
 
             set_leftNotifiedPlayerIds.Remove(playerId);
+
+            string incomingAvatarId = FirstNonEmpty(state.avatarId, state.avatarCode);
+            string incomingAvatarRev = FirstNonEmpty(state.avatarRev);
+            bool payloadHasAvatarId = !string.IsNullOrEmpty(payloadJson) &&
+                                      payloadJson.IndexOf("\"avatarId\"", StringComparison.Ordinal) >= 0;
+            bool payloadHasAvatarRev = !string.IsNullOrEmpty(payloadJson) &&
+                                       payloadJson.IndexOf("\"avatarRev\"", StringComparison.Ordinal) >= 0;
+
+            // Empty incoming avatar fields must never clear a previously stored remote avatar.
+            dict_remoteStatesByPlayerId.TryGetValue(playerId, out DedicatedRemotePlayerState previousState);
+            string previousAvatarId = previousState != null
+                ? FirstNonEmpty(previousState.avatarId, previousState.avatarCode)
+                : string.Empty;
+            string previousAvatarRev = previousState != null
+                ? FirstNonEmpty(previousState.avatarRev)
+                : string.Empty;
+
+            string resolvedAvatarId = incomingAvatarId;
+            string resolvedAvatarRev = incomingAvatarRev;
+            if (string.IsNullOrEmpty(resolvedAvatarId))
+            {
+                resolvedAvatarId = previousAvatarId;
+                if (string.IsNullOrEmpty(resolvedAvatarRev))
+                {
+                    resolvedAvatarRev = previousAvatarRev;
+                }
+            }
+            else if (string.IsNullOrEmpty(resolvedAvatarRev) &&
+                     string.Equals(resolvedAvatarId, previousAvatarId, StringComparison.Ordinal))
+            {
+                resolvedAvatarRev = previousAvatarRev;
+            }
+            state.avatarId = resolvedAvatarId;
+            state.avatarRev = resolvedAvatarRev;
+
             dict_remoteStatesByPlayerId[playerId] = state;
             RemotePlayerStateReceived?.Invoke(state);
 
             if (logRemotePlayerState)
             {
+                string remoteRoomId = !string.IsNullOrWhiteSpace(state.roomId)
+                    ? state.roomId
+                    : (wsClient != null ? wsClient.RoomId : null);
                 Debug.Log("[DedicatedRemotePlayerStateReceiver] Remote player_state received | playerId=" +
                           playerId + " | sequence=" + state.sequence +
                           " | pos=" + state.Position +
                           " | remoteCount=" + RemotePlayerCount +
-                          BuildFormatLog(raw));
+                          " | incomingAvatarId=" + AvatarValidationSyncHook.FormatValue(incomingAvatarId) +
+                          " | incomingAvatarRev=" + AvatarValidationSyncHook.FormatValue(incomingAvatarRev) +
+                          " | resolvedAvatarId=" + AvatarValidationSyncHook.FormatValue(resolvedAvatarId) +
+                          " | resolvedAvatarRev=" + AvatarValidationSyncHook.FormatValue(resolvedAvatarRev) +
+                          " | payloadHasAvatarId=" + payloadHasAvatarId +
+                          " | payloadHasAvatarRev=" + payloadHasAvatarRev +
+                          BuildFormatLog(raw) +
+                          AvatarValidationSyncHook.CorrelationSuffix(
+                              playerId: playerId,
+                              roomId: remoteRoomId,
+                              sequence: state.sequence.ToString(),
+                              avatarId: resolvedAvatarId,
+                              avatarRev: resolvedAvatarRev));
             }
+        }
+
+        //* این تابع payload وضعیت ریموت را از حالت تخت قدیمی یا قالب تودرتوی سرور ریل‌تایم می خواند.
+        //* سرور ریل‌تایم وضعیت حرکت را زیر data/state می فرستد ولی avatarId/avatarRev را در ریشه هم می گذارد.
+        private static DedicatedRemotePlayerState ParseRemotePlayerState(string payloadJson)
+        {
+            if (string.IsNullOrWhiteSpace(payloadJson)) return null;
+
+            string normalized = payloadJson.Trim();
+            DedicatedRemotePlayerState state = JsonUtility.FromJson<DedicatedRemotePlayerState>(normalized);
+            if (state == null) state = new DedicatedRemotePlayerState();
+
+            // Motion fields (flat px/rx or nested position/rotation objects) may live
+            // inside data/state on relayed presence payloads.
+            RealtimeMovementSnapshot snapshot = null;
+            RealtimeMovementPayloadJson.TryParse(normalized, out snapshot);
+            if (snapshot != null)
+            {
+                bool hasMotion =
+                    normalized.IndexOf("\"px\"", StringComparison.Ordinal) >= 0 ||
+                    normalized.IndexOf("\"position\"", StringComparison.Ordinal) >= 0;
+                if (hasMotion)
+                {
+                    state.px = snapshot.position.x;
+                    state.py = snapshot.position.y;
+                    state.pz = snapshot.position.z;
+
+                    if (normalized.IndexOf("\"rx\"", StringComparison.Ordinal) >= 0 ||
+                        normalized.IndexOf("\"rotation\"", StringComparison.Ordinal) >= 0)
+                    {
+                        state.rx = snapshot.rotation.x;
+                        state.ry = snapshot.rotation.y;
+                        state.rz = snapshot.rotation.z;
+                        state.rw = snapshot.rotation.w;
+                    }
+
+                    if (normalized.IndexOf("\"vx\"", StringComparison.Ordinal) >= 0 ||
+                        normalized.IndexOf("\"velocity\"", StringComparison.Ordinal) >= 0)
+                    {
+                        state.vx = snapshot.velocity.x;
+                        state.vy = snapshot.velocity.y;
+                        state.vz = snapshot.velocity.z;
+                    }
+
+                    if (snapshot.sequence > 0) state.sequence = snapshot.sequence;
+                }
+            }
+
+            DedicatedRemotePlayerState dataNested = ParseNestedPlayerState(normalized, "data");
+            DedicatedRemotePlayerState stateNested = ParseNestedPlayerState(normalized, "state");
+            DedicatedRemotePlayerState nested = dataNested ?? stateNested;
+
+            if (nested != null)
+            {
+                if (string.IsNullOrWhiteSpace(state.userId))
+                    state.userId = FirstNonEmpty(dataNested != null ? dataNested.userId : null,
+                        stateNested != null ? stateNested.userId : null);
+                // Keep the server-provided outer userId authoritative for player identity;
+                // only use the nested player id when the outer payload has no identity.
+                if (string.IsNullOrWhiteSpace(state.playerId) &&
+                    string.IsNullOrWhiteSpace(state.userId))
+                {
+                    state.playerId = FirstNonEmpty(dataNested != null ? dataNested.playerId : null,
+                        stateNested != null ? stateNested.playerId : null);
+                }
+                if (string.IsNullOrWhiteSpace(state.userName))
+                    state.userName = FirstNonEmpty(dataNested != null ? dataNested.userName : null,
+                        stateNested != null ? stateNested.userName : null);
+                if (string.IsNullOrWhiteSpace(state.connectionId)) state.connectionId = nested.connectionId;
+                if (string.IsNullOrWhiteSpace(state.roomId)) state.roomId = nested.roomId;
+                if (string.IsNullOrWhiteSpace(state.serverId)) state.serverId = nested.serverId;
+                if (string.IsNullOrWhiteSpace(state.sessionId)) state.sessionId = nested.sessionId;
+                if (string.IsNullOrWhiteSpace(state.type)) state.type = nested.type;
+                if (state.clientTimestampUnixMs <= 0) state.clientTimestampUnixMs = nested.clientTimestampUnixMs;
+                if (state.serverTimestampUnixMs <= 0) state.serverTimestampUnixMs = nested.serverTimestampUnixMs;
+            }
+
+            // avatarId is preferred; the legacy dedicated-server alias avatarCode is
+            // accepted when avatarId is absent/empty in the outer, data, or state payload.
+            state.avatarId = FirstNonEmpty(
+                state.avatarId,
+                state.avatarCode,
+                dataNested != null ? dataNested.avatarId : null,
+                dataNested != null ? dataNested.avatarCode : null,
+                stateNested != null ? stateNested.avatarId : null,
+                stateNested != null ? stateNested.avatarCode : null,
+                snapshot != null ? snapshot.avatarId : null);
+            state.avatarRev = FirstNonEmpty(
+                state.avatarRev,
+                dataNested != null ? dataNested.avatarRev : null,
+                stateNested != null ? stateNested.avatarRev : null,
+                snapshot != null ? snapshot.avatarRev : null);
+            return state;
+        }
+
+        private static DedicatedRemotePlayerState ParseNestedPlayerState(string payloadJson, string key)
+        {
+            string nestedJson = ReadNestedPlayerStateJson(payloadJson, key);
+            if (string.IsNullOrWhiteSpace(nestedJson)) return null;
+            try { return JsonUtility.FromJson<DedicatedRemotePlayerState>(nestedJson); }
+            catch { return null; }
+        }
+
+        private static string ReadNestedPlayerStateJson(string payloadJson, string key)
+        {
+            string raw = RealtimeJsonUtil.ReadRawValue(payloadJson, key, string.Empty);
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            raw = raw.Trim();
+            if (raw.Length >= 2 && raw[0] == '{' && raw[raw.Length - 1] == '}') return raw;
+            return string.Empty;
+        }
+
+        private static string FirstNonEmpty(params string[] values)
+        {
+            if (values == null) return string.Empty;
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(values[i])) return values[i].Trim();
+            }
+            return string.Empty;
         }
 
         private void HandlePlayerJoined(string raw)
@@ -230,6 +432,8 @@ namespace Network_A.DedicatedGameServer.Client
                 joinedPlayerId = joinedPlayerId.Trim();
                 set_leftNotifiedPlayerIds.Remove(joinedPlayerId);
                 dict_lastSequenceByPlayerId.Remove(joinedPlayerId);
+                dict_hiddenVisibilityByPlayerId.Remove(joinedPlayerId);
+                dict_disconnectedByPlayerId.Remove(joinedPlayerId);
             }
 
             RemotePlayerJoined?.Invoke(evt);
@@ -238,6 +442,7 @@ namespace Network_A.DedicatedGameServer.Client
             {
                 Debug.Log("[DedicatedRemotePlayerStateReceiver] Remote player joined | playerId=" +
                           evt.ResolvePlayerId() + " | userId=" + evt.userId + " | roomId=" + evt.roomId +
+                          " | onlineCount=" + evt.onlineCount +
                           BuildFormatLog(raw));
             }
         }
@@ -275,6 +480,8 @@ namespace Network_A.DedicatedGameServer.Client
                 set_leftNotifiedPlayerIds.Add(playerId);
                 dict_remoteStatesByPlayerId.Remove(playerId);
                 dict_lastSequenceByPlayerId.Remove(playerId);
+                dict_hiddenVisibilityByPlayerId.Remove(playerId);
+                dict_disconnectedByPlayerId.Remove(playerId);
             }
 
             RemotePlayerLeft?.Invoke(evt);
@@ -283,8 +490,85 @@ namespace Network_A.DedicatedGameServer.Client
             {
                 Debug.Log("[DedicatedRemotePlayerStateReceiver] Remote player left | playerId=" +
                           playerId + " | reason=" + evt.reason + " | remoteCount=" + RemotePlayerCount +
+                          " | onlineCount=" + evt.onlineCount +
                           BuildFormatLog(raw));
             }
+        }
+
+        private void HandlePlayerConnectionState(string raw)
+        {
+            DedicatedRemotePlayerConnectionEvent evt;
+            try
+            {
+                evt = JsonUtility.FromJson<DedicatedRemotePlayerConnectionEvent>(ReadPayloadOrRawJson(raw));
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("[DedicatedRemotePlayerStateReceiver] player_connection_state parse failed | " + ex.Message);
+                return;
+            }
+
+            if (evt == null) return;
+            string playerId = evt.ResolvePlayerId();
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+            if (ignoreOwnPlayerState && wsClient != null &&
+                (string.Equals(playerId, wsClient.PlayerId, StringComparison.Ordinal) ||
+                 string.Equals(playerId, wsClient.UserId, StringComparison.Ordinal))) return;
+
+            evt.rawJson = raw;
+            if (evt.connected) dict_disconnectedByPlayerId.Remove(playerId);
+            else dict_disconnectedByPlayerId[playerId] = evt;
+            RemotePlayerConnectionChanged?.Invoke(evt);
+        }
+
+        //* این تابع پیام authoritative مخفی یا قابل مشاهده بودن پلیر وب جی ال را دریافت می کند.
+        private void HandlePlayerVisibility(string raw)
+        {
+            DedicatedRemotePlayerVisibilityEvent evt = null;
+            string payloadJson = ReadPayloadOrRawJson(raw);
+
+            try
+            {
+                evt = JsonUtility.FromJson<DedicatedRemotePlayerVisibilityEvent>(payloadJson);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError(
+                    "[DedicatedRemotePlayerStateReceiver] player_visibility parse failed | " +
+                    ex.Message);
+                return;
+            }
+
+            if (evt == null) return;
+
+            evt.rawJson = raw;
+            string playerId = evt.ResolvePlayerId();
+            if (string.IsNullOrWhiteSpace(playerId)) return;
+
+            if (ignoreOwnPlayerState &&
+                wsClient != null &&
+                string.Equals(playerId, wsClient.PlayerId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (evt.hidden)
+            {
+                dict_hiddenVisibilityByPlayerId[playerId] = evt;
+            }
+            else
+            {
+                dict_hiddenVisibilityByPlayerId.Remove(playerId);
+            }
+
+            RemotePlayerVisibilityChanged?.Invoke(evt);
+
+            Debug.Log(
+                "[DedicatedRemotePlayerStateReceiver] Remote player_visibility received | playerId=" +
+                playerId +
+                " | hidden=" +
+                evt.hidden +
+                BuildFormatLog(raw));
         }
 
         private void HandlePlayerStateAccepted(string raw)
@@ -335,6 +619,8 @@ namespace Network_A.DedicatedGameServer.Client
             dict_remoteStatesByPlayerId.Clear();
             set_leftNotifiedPlayerIds.Clear();
             dict_lastSequenceByPlayerId.Clear();
+            dict_hiddenVisibilityByPlayerId.Clear();
+            dict_disconnectedByPlayerId.Clear();
 
             if (previousCount > 0)
             {
@@ -499,6 +785,10 @@ namespace Network_A.DedicatedGameServer.Client
         public float vy;
         public float vz;
 
+        public string avatarId;
+        public string avatarRev;
+        public string avatarCode;
+
         public string rawJson;
 
         public Vector3 Position
@@ -537,6 +827,7 @@ namespace Network_A.DedicatedGameServer.Client
         public string serverId;
         public string sessionId;
         public string reason;
+        public int onlineCount;
         public long serverTimeUnixMs;
         public string rawJson;
 
@@ -545,6 +836,52 @@ namespace Network_A.DedicatedGameServer.Client
             if (!string.IsNullOrWhiteSpace(playerId)) return playerId.Trim();
             if (!string.IsNullOrWhiteSpace(userId)) return userId.Trim();
             if (!string.IsNullOrWhiteSpace(connectionId)) return connectionId.Trim();
+            return string.Empty;
+        }
+    }
+
+    [Serializable]
+    public class DedicatedRemotePlayerVisibilityEvent
+    {
+        public string type;
+        public bool hidden;
+        public string userId;
+        public string playerId;
+        public string userName;
+        public string connectionId;
+        public string roomId;
+        public string serverId;
+        public string sessionId;
+        public long clientTimeUnixMs;
+        public long serverTimeUnixMs;
+        public string rawJson;
+
+        public string ResolvePlayerId()
+        {
+            if (!string.IsNullOrWhiteSpace(playerId)) return playerId.Trim();
+            if (!string.IsNullOrWhiteSpace(userId)) return userId.Trim();
+            if (!string.IsNullOrWhiteSpace(connectionId)) return connectionId.Trim();
+            return string.Empty;
+        }
+    }
+
+    [Serializable]
+    public class DedicatedRemotePlayerConnectionEvent
+    {
+        public string type;
+        public bool connected;
+        public string userId;
+        public string playerId;
+        public string connectionId;
+        public string roomId;
+        public string reason;
+        public long serverTimeUnixMs;
+        public string rawJson;
+
+        public string ResolvePlayerId()
+        {
+            if (!string.IsNullOrWhiteSpace(playerId)) return playerId.Trim();
+            if (!string.IsNullOrWhiteSpace(userId)) return userId.Trim();
             return string.Empty;
         }
     }

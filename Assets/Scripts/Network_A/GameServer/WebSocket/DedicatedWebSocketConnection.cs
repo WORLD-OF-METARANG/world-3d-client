@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,10 +13,17 @@ namespace Network_A.GameServer.WebSocket
 {
     public class DedicatedWebSocketConnection
     {
+        private const int CloseWriteDrainTimeoutMilliseconds = 2000;
+        private const int CloseFrameWriteTimeoutMilliseconds = 2000;
+
         private readonly TcpClient tcpClient;
-        private readonly CancellationToken serverCancellationToken;
+        private readonly object stateLock = new object();
+        private readonly SemaphoreSlim writeGate = new SemaphoreSlim(1, 1);
+        private readonly CancellationTokenSource abortCts = new CancellationTokenSource();
+        private readonly CancellationTokenSource writeLifetimeCts;
         private NetworkStream stream;
-        private bool isClosed;
+        private bool closingStarted;
+        private TaskCompletionSource<bool> closeCompletion;
 
         public string ConnectionId { get; private set; }
         public string RemoteEndPoint { get; private set; }
@@ -29,7 +37,9 @@ namespace Network_A.GameServer.WebSocket
         public DedicatedWebSocketConnection(TcpClient tcpClient, CancellationToken serverCancellationToken)
         {
             this.tcpClient = tcpClient;
-            this.serverCancellationToken = serverCancellationToken;
+            writeLifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(
+                serverCancellationToken,
+                abortCts.Token);
 
             ConnectionId = Guid.NewGuid().ToString("N");
             RemoteEndPoint = tcpClient.Client.RemoteEndPoint != null
@@ -42,24 +52,64 @@ namespace Network_A.GameServer.WebSocket
         {
             try
             {
-                stream = tcpClient.GetStream();
+                CancellationToken connectionToken = writeLifetimeCts.Token;
+                NetworkStream openedStream = tcpClient.GetStream();
+                bool streamAssigned;
 
-                await PerformHandshakeAsync(serverCancellationToken);
+                lock (stateLock)
+                {
+                    streamAssigned = !closingStarted;
+                    if (streamAssigned) stream = openedStream;
+                }
 
-                IsOpen = true;
+                if (!streamAssigned)
+                {
+                    try
+                    {
+                        openedStream.Close();
+                    }
+                    catch
+                    {
+                    }
+
+                    await CloseAsync("closed");
+                    return;
+                }
+
+                await PerformHandshakeAsync(connectionToken);
+
+                bool opened;
+                lock (stateLock)
+                {
+                    opened = !closingStarted;
+                    if (opened) IsOpen = true;
+                }
+
+                if (!opened)
+                {
+                    await CloseAsync("closed");
+                    return;
+                }
+
                 Opened?.Invoke(this);
 
-                await SendServerHelloAsync(serverCancellationToken);
+                if (!IsOpen)
+                {
+                    await CloseAsync("closed");
+                    return;
+                }
 
-                await ReceiveLoopAsync(serverCancellationToken);
+                await SendServerHelloAsync(connectionToken);
+
+                await ReceiveLoopAsync(connectionToken);
             }
             catch (OperationCanceledException)
             {
-                await CloseInternalAsync("cancelled");
+                await CloseAsync("cancelled");
             }
             catch (Exception ex)
             {
-                await CloseInternalAsync(ex.Message);
+                await CloseAsync(ex.Message);
             }
         }
 
@@ -75,18 +125,30 @@ namespace Network_A.GameServer.WebSocket
         //* این تابع یک پیام متنی را برای کلاینت ارسال می کند.
         public async Task SendTextAsync(string text, CancellationToken cancellationToken = default)
         {
-            if (!IsOpen || stream == null) return;
+            if (!IsOpen) return;
 
             byte[] frame = DedicatedWebSocketFrameCodec.BuildTextFrame(text);
-
-            await stream.WriteAsync(frame, 0, frame.Length, cancellationToken);
-            await stream.FlushAsync(cancellationToken);
+            await WriteBytesAsync(frame, cancellationToken, false).ConfigureAwait(false);
         }
 
         //* این تابع کانکشن را با ارسال فریم کلوز می بندد.
-        public async Task CloseAsync(string reason)
+        public Task CloseAsync(string reason)
         {
-            await CloseInternalAsync(reason);
+            TaskCompletionSource<bool> ownedCompletion;
+
+            lock (stateLock)
+            {
+                if (closeCompletion != null) return closeCompletion.Task;
+
+                closingStarted = true;
+                IsOpen = false;
+                ownedCompletion = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                closeCompletion = ownedCompletion;
+            }
+
+            _ = CompleteCloseAsync(reason, ownedCompletion);
+            return ownedCompletion.Task;
         }
 
         //* این تابع هندشیک اچ تی تی پی آپگرید وب سوکت را انجام می دهد.
@@ -111,8 +173,13 @@ namespace Network_A.GameServer.WebSocket
 
             byte[] responseBytes = Encoding.ASCII.GetBytes(response);
 
-            await stream.WriteAsync(responseBytes, 0, responseBytes.Length, cancellationToken);
-            await stream.FlushAsync(cancellationToken);
+            bool written = await WriteBytesAsync(responseBytes, cancellationToken, true)
+                .ConfigureAwait(false);
+
+            if (!written)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
         }
 
         //* این تابع حلقه دریافت پیام های وب سوکت را تا زمان قطع کانکشن اجرا می کند.
@@ -124,15 +191,14 @@ namespace Network_A.GameServer.WebSocket
 
                 if (frame.IsClose())
                 {
-                    await CloseInternalAsync("client_closed");
+                    await CloseAsync("client_closed");
                     return;
                 }
 
                 if (frame.IsPing())
                 {
                     byte[] pong = DedicatedWebSocketFrameCodec.BuildPongFrame(frame.payload);
-                    await stream.WriteAsync(pong, 0, pong.Length, cancellationToken);
-                    await stream.FlushAsync(cancellationToken);
+                    await WriteBytesAsync(pong, cancellationToken, false).ConfigureAwait(false);
                     continue;
                 }
 
@@ -225,32 +291,219 @@ namespace Network_A.GameServer.WebSocket
         }
 
         //* این تابع کانکشن را تمیز می بندد و رویداد کلوز را فقط یک بار صدا می زند.
-        private async Task CloseInternalAsync(string reason)
+        private async Task<bool> WriteBytesAsync(
+            byte[] bytes,
+            CancellationToken cancellationToken,
+            bool allowWhenNotOpen)
         {
-            if (isClosed) return;
+            if (bytes == null || bytes.Length == 0) return true;
+            if (!allowWhenNotOpen && !IsOpen) return false;
 
-            isClosed = true;
-            IsOpen = false;
+            CancellationTokenSource linkedCts = null;
+            CancellationToken lifetimeToken = writeLifetimeCts.Token;
+            CancellationToken writeToken = lifetimeToken;
+
+            if (cancellationToken.CanBeCanceled &&
+                cancellationToken != lifetimeToken)
+            {
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    lifetimeToken,
+                    cancellationToken);
+                writeToken = linkedCts.Token;
+            }
+
+            bool gateAcquired = false;
 
             try
             {
-                if (stream != null)
+                await writeGate.WaitAsync(writeToken).ConfigureAwait(false);
+                gateAcquired = true;
+
+                NetworkStream targetStream;
+
+                lock (stateLock)
                 {
-                    byte[] closeFrame = DedicatedWebSocketFrameCodec.BuildCloseFrame();
-                    await stream.WriteAsync(closeFrame, 0, closeFrame.Length);
-                    await stream.FlushAsync();
+                    if (closingStarted || stream == null) return false;
+                    if (!allowWhenNotOpen && !IsOpen) return false;
+                    targetStream = stream;
                 }
+
+                await targetStream.WriteAsync(bytes, 0, bytes.Length, writeToken)
+                    .ConfigureAwait(false);
+                await targetStream.FlushAsync(writeToken).ConfigureAwait(false);
+                return true;
+            }
+            finally
+            {
+                if (gateAcquired) writeGate.Release();
+                linkedCts?.Dispose();
+            }
+        }
+
+        private async Task CompleteCloseAsync(
+            string reason,
+            TaskCompletionSource<bool> completion)
+        {
+            string normalizedReason = string.IsNullOrWhiteSpace(reason) ? "closed" : reason;
+
+            try
+            {
+                NetworkStream targetStream;
+                lock (stateLock)
+                {
+                    targetStream = stream;
+                }
+
+                if (targetStream != null)
+                {
+                    bool gateAcquired = false;
+
+                    try
+                    {
+                        gateAcquired = await writeGate
+                            .WaitAsync(CloseWriteDrainTimeoutMilliseconds)
+                            .ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        gateAcquired = false;
+                    }
+
+                    if (gateAcquired)
+                    {
+                        try
+                        {
+                            await WriteCloseFrameBestEffortAsync(targetStream)
+                                .ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            writeGate.Release();
+                        }
+                    }
+                    else
+                    {
+                        ForceAbort();
+                    }
+                }
+
+                CloseTransport();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                CloseTransport();
+
+                try
+                {
+                    Closed?.Invoke(this, normalizedReason);
+                }
+                catch
+                {
+                }
+
+                completion.TrySetResult(true);
+            }
+        }
+
+        private async Task WriteCloseFrameBestEffortAsync(NetworkStream targetStream)
+        {
+            byte[] closeFrame = DedicatedWebSocketFrameCodec.BuildCloseFrame();
+
+            Task writeTask;
+            try
+            {
+                writeTask = WriteAndFlushAsync(targetStream, closeFrame, abortCts.Token);
+            }
+            catch
+            {
+                return;
+            }
+
+            Task timeoutTask = Task.Delay(CloseFrameWriteTimeoutMilliseconds);
+            Task completed = await Task.WhenAny(writeTask, timeoutTask).ConfigureAwait(false);
+
+            if (completed != writeTask)
+            {
+                ForceAbort();
+                _ = ObserveTask(writeTask);
+                return;
+            }
+
+            try
+            {
+                await writeTask.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        private static async Task WriteAndFlushAsync(
+            Stream targetStream,
+            byte[] bytes,
+            CancellationToken cancellationToken)
+        {
+            await targetStream.WriteAsync(bytes, 0, bytes.Length, cancellationToken)
+                .ConfigureAwait(false);
+            await targetStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        private static async Task ObserveTask(Task task)
+        {
+            if (task == null) return;
+
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        private void ForceAbort()
+        {
+            try
+            {
+                abortCts.Cancel();
             }
             catch
             {
             }
 
-            try
+            CloseTransport();
+        }
+
+        private void CloseTransport()
+        {
+            NetworkStream targetStream;
+
+            lock (stateLock)
             {
-                if (stream != null) stream.Close();
+                targetStream = stream;
+                stream = null;
             }
-            catch
+
+            if (targetStream != null)
             {
+                try
+                {
+                    targetStream.Close();
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    targetStream.Dispose();
+                }
+                catch
+                {
+                }
             }
 
             try
@@ -261,7 +514,13 @@ namespace Network_A.GameServer.WebSocket
             {
             }
 
-            Closed?.Invoke(this, string.IsNullOrWhiteSpace(reason) ? "closed" : reason);
+            try
+            {
+                tcpClient.Dispose();
+            }
+            catch
+            {
+            }
         }
 
         /*
